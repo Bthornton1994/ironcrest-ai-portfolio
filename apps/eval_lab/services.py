@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from contracts.models import ClubId, FaultSpec, MaintenanceIncident, Principal
 from policy_guard import (
+    CircuitBreaker,
     DeadLetterQueue,
     IdempotencyClaim,
     IdempotencyPendingError,
@@ -19,9 +20,11 @@ from policy_guard import (
     RateLimitError,
     SimClock,
     SqliteIdempotencyStore,
+    TransientError,
     UpstreamTimeout,
 )
 
+WORK_ORDER_LATENCY_MS = 60.0
 REQUIRED_INCIDENT_FIELDS = ("asset_id", "severity", "summary")
 
 
@@ -115,6 +118,9 @@ class WorkOrderService:
     A claim is released only by a failure before the write starts. Once it starts, any failure
     leaves the claim pending, because a retry could write twice, and is reported as
     ``IdempotencyPendingError``: the caller must not conclude that nothing was written.
+
+    Pass the circuit breaker to ``create`` rather than wrapping ``create`` in it. The claim is
+    looked up first, so an open breaker cannot hide a pending or completed delivery.
     """
 
     clock: SimClock
@@ -129,7 +135,9 @@ class WorkOrderService:
     on_after_write: Callable[[dict[str, object]], None] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def create(self, payload: dict[str, object], *, principal: Principal) -> dict[str, object]:
+    def create(
+        self, payload: dict[str, object], *, principal: Principal, breaker: CircuitBreaker | None = None
+    ) -> dict[str, object]:
         # One private snapshot: the caller may change its dict while this runs, and the request that
         # was authorized must be the one that is fingerprinted and written.
         payload = copy.deepcopy(payload)
@@ -139,24 +147,37 @@ class WorkOrderService:
         if self.asset_clubs.get(str(payload["asset_id"])) != club_id:
             raise AssetScopeError(principal, club_id)
 
-        self.clock.advance(60.0)
         key = f"{club_id}:{payload['idempotency_key']}"
         claim = self._claim(key, request_fingerprint(payload))
         if claim.status == "done":
+            self.clock.advance(WORK_ORDER_LATENCY_MS)
             return {**claim.result, "deduplicated": True}
-        try:
+
+        write_started = False
+
+        def call_upstream() -> dict[str, object]:
+            nonlocal write_started
+            self.clock.advance(WORK_ORDER_LATENCY_MS)
             self._reach_upstream()
-        except BaseException:
-            self.idempotency.release(key, claim.token)
-            raise
-        # Outside that try: from here the write may have happened, whatever the exception type,
-        # so the claim must never be released.
+            write_started = True
+            try:
+                result = self._write(payload)
+                self.idempotency.complete(key, claim.token, result)
+            except Exception as exc:
+                raise IdempotencyPendingError(
+                    "the write started but was not confirmed",
+                    counts_as_breaker_failure=isinstance(exc, TransientError),
+                ) from exc
+            return result
+
         try:
-            result = self._write(payload)
-            self.idempotency.complete(key, claim.token, result)
-        except Exception as exc:
-            raise IdempotencyPendingError("the write started but was not confirmed") from exc
-        return result
+            return call_upstream() if breaker is None else breaker.call(call_upstream)
+        except BaseException:
+            # Refused by the breaker or failed on the way: nothing was written, so free the key.
+            # Once the write has started it may exist, whatever the exception type: keep the claim.
+            if not write_started:
+                self.idempotency.release(key, claim.token)
+            raise
 
     def _claim(self, key: str, fingerprint: str) -> IdempotencyClaim:
         deadline = time.monotonic() + self.pending_wait_s

@@ -194,9 +194,11 @@ def test_a_pending_claim_is_reported_as_unknown_write_status(
         store.close()
 
 
-@pytest.mark.parametrize("error", [UpstreamTimeout("after the write"), OSError("disk full")], ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize(
+    ("error", "failures"), [(UpstreamTimeout("after the write"), 1), (OSError("disk full"), 0)], ids=["timeout", "disk-full"]
+)
 def test_a_write_that_is_not_confirmed_is_never_reported_as_not_written(
-    error: Exception, breakers: list[CircuitBreaker], monkeypatch: pytest.MonkeyPatch
+    error: Exception, failures: int, breakers: list[CircuitBreaker], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def explode(record: dict[str, object]) -> None:
         raise error
@@ -205,7 +207,7 @@ def test_a_write_that_is_not_confirmed_is_never_reported_as_not_written(
         agent_module, "WorkOrderService", functools.partial(WorkOrderService, pending_wait_s=0.0, on_after_write=explode)
     )
     resp = TriageAgent(WORLD, "routed").run_case(STORM)
-    assert resp.work_order_writes == 1 and breakers[0].failures == 0
+    assert resp.work_order_writes == 1 and breakers[0].failures == failures
     _assert_reports_unknown_status(STORM, resp)
 
 
@@ -241,7 +243,7 @@ WO = {"club_id": "downtown", "asset_id": "DT-ROWER-01", "priority": "P2", "summa
 OTHER = {"club_id": "westside", "asset_id": "WS-RACK-01", "priority": "P1", "summary": "Changed.", "idempotency_key": "k-2"}
 
 
-@pytest.mark.parametrize("moment", ["ownership-check", "after-authorization", "before-claim", "after-claim"])
+@pytest.mark.parametrize("moment", ["ownership-check", "upstream-call", "before-claim", "after-claim"])
 def test_changing_the_callers_dict_during_create_changes_nothing(moment: str) -> None:
     payload = dict(WO)
     fired: list[str] = []
@@ -260,7 +262,7 @@ def test_changing_the_callers_dict_during_create_changes_nothing(moment: str) ->
     class Clock(SimClock):
         def advance(self, ms: float) -> None:
             super().advance(ms)
-            mutate("after-authorization")
+            mutate("upstream-call")
 
     class Store(IdempotencyStore):
         claims: list[tuple[str, str]] = []

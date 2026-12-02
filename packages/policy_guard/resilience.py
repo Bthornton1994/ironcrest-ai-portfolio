@@ -77,9 +77,15 @@ class IdempotencyConflictError(Exception):
 class IdempotencyPendingError(Exception):
     """An attempt with this key started and has not been confirmed, so its write may exist.
 
-    Deliberately not a ``TransientError``: it says nothing about upstream health, so it must not
-    trip a circuit breaker, and retrying cannot resolve it. Someone has to reconcile the claim.
+    Deliberately not a ``TransientError``: retrying cannot resolve it, someone has to reconcile
+    the claim. Upstream health is a separate question. ``counts_as_breaker_failure`` is set only
+    when this call's own write hit a transient upstream failure; meeting another delivery's claim
+    says nothing about the upstream.
     """
+
+    def __init__(self, message: str, *, counts_as_breaker_failure: bool = False):
+        super().__init__(message)
+        self.counts_as_breaker_failure = counts_as_breaker_failure
 
 
 @dataclass(frozen=True)
@@ -371,8 +377,9 @@ class CircuitBreaker:
     """Thread-safe breaker. The lock guards state only and is never held while ``fn`` runs.
 
     Once the reset timeout passes, one caller is admitted as the probe; every other caller gets
-    ``CircuitOpenError`` until it finishes. A non-transient error says nothing about upstream
-    health, so it changes no counter and leaves the next caller free to probe.
+    ``CircuitOpenError`` until it finishes. Failures are transient errors and errors marked
+    ``counts_as_breaker_failure``. Any other error says nothing about upstream health, so it
+    changes no counter and leaves the next caller free to probe.
     """
 
     def __init__(self, failure_threshold: int = 3, reset_timeout_ms: float = 30_000, clock: Clock | None = None):
@@ -409,7 +416,7 @@ class CircuitBreaker:
             with self._lock:
                 if generation == self._generation:
                     self._probe_in_flight = False
-                    if isinstance(exc, TransientError):
+                    if isinstance(exc, TransientError) or getattr(exc, "counts_as_breaker_failure", False):
                         self._record_failure()
             raise
         with self._lock:

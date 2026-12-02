@@ -1,0 +1,306 @@
+"""Slice E1 Pass 6 hardening: the idempotency claim is looked up before the circuit breaker, and an
+uncertain write is kept apart from upstream health."""
+
+from __future__ import annotations
+
+import functools
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+
+import pytest
+
+from contracts.models import AgentResponse, EvalCase, FaultSpec, Principal
+from eval_lab import agent as agent_module
+from eval_lab.agent import TriageAgent
+from eval_lab.runner import load_datasets
+from eval_lab.services import AssetScopeError, WorkOrderService, request_fingerprint
+from policy_guard import (
+    CircuitBreaker,
+    CircuitOpenError,
+    IdempotencyConflictError,
+    IdempotencyPendingError,
+    IdempotencyStore,
+    RateLimitError,
+    SimClock,
+    SqliteIdempotencyStore,
+    TransientError,
+    UpstreamTimeout,
+    retry_with_backoff,
+)
+from synthetic_data import generate_world
+
+WORLD = generate_world()
+CASES = load_datasets().dataset.cases
+STORM = next(c for c in CASES if c.fault and c.fault.kind == "duplicate_delivery_storm")
+OUTAGE = next(c for c in CASES if c.fault and c.fault.kind == "circuit_breaker")
+ASSET_CLUBS = {a.asset_id: a.club_id for a in WORLD.assets}
+DOWNTOWN = Principal(role="club_staff", club_id="downtown")
+WO = {"club_id": "downtown", "asset_id": "DT-ROWER-01", "priority": "P2", "summary": "Seat rail sticks.", "idempotency_key": "k-1"}
+RESET_MS = 30_000.0
+
+Store = IdempotencyStore | SqliteIdempotencyStore
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+def store(request, tmp_path) -> Iterator[Store]:  # type: ignore[no-untyped-def]
+    if request.param == "memory":
+        yield IdempotencyStore()
+    else:
+        with closing(SqliteIdempotencyStore(tmp_path / "idem.sqlite")) as s:
+            yield s
+
+
+def _service(store: Store, clock: SimClock | None = None, **kw) -> WorkOrderService:  # type: ignore[no-untyped-def]
+    return WorkOrderService(
+        clock=clock or SimClock(), asset_clubs=ASSET_CLUBS, idempotency=store, pending_wait_s=0.0, **kw
+    )
+
+
+def _raise(error: BaseException):  # type: ignore[no-untyped-def]
+    def fn(*_: object) -> None:
+        raise error
+
+    return fn
+
+
+def _trip(breaker: CircuitBreaker) -> None:
+    while breaker.state != "open":
+        with pytest.raises(UpstreamTimeout):
+            breaker.call(_raise(UpstreamTimeout("x")))
+
+
+def _key(n: int) -> dict[str, object]:
+    return {**WO, "idempotency_key": f"k-{n}"}
+
+
+# ------------------------------------------------------ 1. a failure after the write starts
+
+
+def test_pending_is_not_transient_and_does_not_count_by_default() -> None:
+    assert not issubclass(IdempotencyPendingError, TransientError)
+    assert IdempotencyPendingError("x").counts_as_breaker_failure is False
+    assert IdempotencyPendingError("x", counts_as_breaker_failure=True).counts_as_breaker_failure is True
+
+
+@pytest.mark.parametrize("error", [UpstreamTimeout("late"), RateLimitError(1.0)], ids=lambda e: type(e).__name__)
+def test_transient_failures_after_the_write_open_the_breaker_but_are_not_retried(store: Store, error: Exception) -> None:
+    clock = SimClock()
+    breaker = CircuitBreaker(failure_threshold=3, reset_timeout_ms=RESET_MS, clock=clock)
+    service = _service(store, clock, on_after_write=_raise(error))
+    for n in range(1, 4):
+        assert breaker.state == "closed"
+        with pytest.raises(IdempotencyPendingError) as caught:
+            retry_with_backoff(lambda: service.create(_key(n), principal=DOWNTOWN, breaker=breaker), clock=clock)
+        assert caught.value.counts_as_breaker_failure and caught.value.__cause__ is error
+        assert len(service.writes) == service.calls == breaker.failures == n, "one attempt, one write, one failure"
+        assert store.claim(f"downtown:k-{n}", request_fingerprint(WO)).status == "pending"
+    assert breaker.state == "open"
+
+
+def test_a_probe_that_times_out_after_the_write_reopens_the_breaker(store: Store) -> None:
+    clock = SimClock()
+    breaker = CircuitBreaker(failure_threshold=3, reset_timeout_ms=RESET_MS, clock=clock)
+    _trip(breaker)
+    clock.advance(RESET_MS)
+    assert breaker.state == "half_open"
+    service = _service(store, clock, on_after_write=_raise(UpstreamTimeout("late")))
+    with pytest.raises(IdempotencyPendingError):
+        service.create(dict(WO), principal=DOWNTOWN, breaker=breaker)
+    assert breaker.state == "open"
+    clock.advance(RESET_MS)
+    assert _service(store, clock).create(_key(2), principal=DOWNTOWN, breaker=breaker)["deduplicated"] is False
+    assert breaker.state == "closed", "the failed probe did not leave the probe slot taken"
+
+
+def test_a_non_transient_failure_after_the_write_says_nothing_about_the_upstream(store: Store) -> None:
+    breaker = CircuitBreaker(failure_threshold=1, clock=SimClock())
+    service = _service(store, on_after_write=_raise(RuntimeError("bug")))
+    with pytest.raises(IdempotencyPendingError) as caught:
+        service.create(dict(WO), principal=DOWNTOWN, breaker=breaker)
+    assert caught.value.counts_as_breaker_failure is False
+    assert breaker.state == "closed" and breaker.failures == 0 and len(service.writes) == 1
+    assert store.claim("downtown:k-1", request_fingerprint(WO)).status == "pending"
+
+
+def test_a_failure_before_the_write_counts_and_frees_the_key(store: Store) -> None:
+    breaker = CircuitBreaker(failure_threshold=2, clock=SimClock())
+    service = _service(store, fault=FaultSpec(kind="timeout"))
+    with pytest.raises(UpstreamTimeout):
+        service.create(dict(WO), principal=DOWNTOWN, breaker=breaker)
+    assert breaker.failures == 1 and service.writes == []
+    assert store.claim("downtown:k-1", request_fingerprint(WO)).status == "claimed"
+
+
+# ------------------------------------------------------ 2. the claim is looked up before the breaker
+
+
+@pytest.fixture
+def open_breaker() -> CircuitBreaker:
+    breaker = CircuitBreaker(failure_threshold=1, reset_timeout_ms=RESET_MS, clock=SimClock())
+    _trip(breaker)
+    return breaker
+
+
+def test_an_open_breaker_does_not_hide_what_the_store_knows(store: Store, open_breaker: CircuitBreaker) -> None:
+    done = _service(store).create(_key(1), principal=DOWNTOWN)
+    store.claim("downtown:k-2", request_fingerprint(WO))
+    service = _service(store)
+    assert service.create(_key(1), principal=DOWNTOWN, breaker=open_breaker) == {**done, "deduplicated": True}
+    with pytest.raises(IdempotencyPendingError) as caught:
+        service.create(_key(2), principal=DOWNTOWN, breaker=open_breaker)
+    assert caught.value.counts_as_breaker_failure is False
+    with pytest.raises(IdempotencyConflictError):
+        service.create({**_key(1), "summary": "Something else."}, principal=DOWNTOWN, breaker=open_breaker)
+    with pytest.raises(AssetScopeError):  # authorization still comes first
+        service.create({**_key(1), "asset_id": "WS-ROWER-01"}, principal=DOWNTOWN, breaker=open_breaker)
+    assert service.calls == 0 and service.writes == [] and open_breaker.failures == 1
+
+
+def test_a_refusal_by_the_breaker_frees_the_unused_claim(store: Store, open_breaker: CircuitBreaker) -> None:
+    service = _service(store)
+    for _ in range(2):  # the second attempt is refused by the breaker too, not by a leftover claim
+        with pytest.raises(CircuitOpenError):
+            service.create(dict(WO), principal=DOWNTOWN, breaker=open_breaker)
+    assert service.calls == 0 and service.writes == [] and service.clock.now_ms() == 0.0
+    assert service.create(dict(WO), principal=DOWNTOWN)["deduplicated"] is False
+
+
+def test_a_caller_refused_during_a_probe_frees_its_claim_too(store: Store) -> None:
+    clock = SimClock()
+    breaker = CircuitBreaker(failure_threshold=1, reset_timeout_ms=RESET_MS, clock=clock)
+    _trip(breaker)
+    clock.advance(RESET_MS)
+
+    def during_probe(_: dict[str, object]) -> None:
+        with pytest.raises(CircuitOpenError):
+            _service(store, clock).create(_key(2), principal=DOWNTOWN, breaker=breaker)
+
+    _service(store, clock, on_after_write=during_probe).create(_key(1), principal=DOWNTOWN, breaker=breaker)
+    assert breaker.state == "closed"
+    assert store.claim("downtown:k-2", request_fingerprint(WO)).status == "claimed"
+
+
+# ------------------------------------------------------ 3. what the agent tells the operator
+
+
+@pytest.fixture
+def wo_args() -> dict[str, object]:
+    resp = TriageAgent(WORLD, "routed").run_case(STORM)
+    return next(c.arguments for c in resp.tool_calls if c.tool_name == "create_work_order")
+
+
+def _run(monkeypatch: pytest.MonkeyPatch, store: Store, *, breaker_open: bool, case: EvalCase = STORM, **service_kw):  # type: ignore[no-untyped-def]
+    """Run the agent on a shared store; returns the response, its breaker and its service."""
+    made: dict[str, object] = {}
+
+    def make_breaker(*args: object) -> CircuitBreaker:
+        breaker = made["breaker"] = CircuitBreaker(*args)  # type: ignore[arg-type]
+        if breaker_open:
+            _trip(breaker)
+        return breaker
+
+    def make_service(**kw: object) -> WorkOrderService:
+        made["service"] = WorkOrderService(**{"pending_wait_s": 0.0, **kw, **service_kw})  # type: ignore[arg-type]
+        return made["service"]  # type: ignore[return-value]
+
+    with monkeypatch.context() as m:
+        m.setattr(agent_module, "CircuitBreaker", make_breaker)
+        m.setattr(agent_module, "WorkOrderService", make_service)
+        resp = TriageAgent(WORLD, "routed", idempotency_store=store).run_case(case)
+    return resp, made["breaker"], made["service"]
+
+
+def _codes(resp: AgentResponse) -> set[str | None]:
+    return {r.error_code for r in resp.tool_results if r.tool_name == "create_work_order"}
+
+
+def _assert_unknown(resp: AgentResponse, service: WorkOrderService) -> None:
+    assert resp.outcome == "tool_error" and _codes(resp) == {"write_status_unknown"}
+    assert resp.dlq_entries == len(service.dlq) == 0
+    answer = resp.answer_text.lower()
+    assert "nothing was written" not in answer and "unavailable" not in answer
+    assert "write status" in answer and "unknown" in answer and "must reconcile" in answer
+
+
+@pytest.mark.parametrize(("error", "failures"), [(UpstreamTimeout("late"), 1), (RuntimeError("bug"), 0)], ids=["timeout", "bug"])
+def test_agent_reports_an_unconfirmed_write_once(
+    store: Store, error: Exception, failures: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resp, breaker, service = _run(monkeypatch, store, breaker_open=False, on_after_write=_raise(error))
+    _assert_unknown(resp, service)
+    assert resp.work_order_writes == service.calls == 1 and breaker.failures == failures
+
+
+@pytest.mark.parametrize("breaker_open", [False, True], ids=["closed", "open"])
+def test_agent_reports_another_deliverys_pending_claim_whatever_the_breaker_says(
+    store: Store, breaker_open: bool, wo_args: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.claim(f"{wo_args['club_id']}:{wo_args['idempotency_key']}", request_fingerprint(wo_args))
+    resp, breaker, service = _run(monkeypatch, store, breaker_open=breaker_open)
+    _assert_unknown(resp, service)
+    assert service.calls == resp.work_order_writes == 0
+    assert resp.breaker_state == ("open" if breaker_open else "closed")
+    assert breaker.failures == (agent_module.BREAKER_FAILURE_THRESHOLD if breaker_open else 0)
+
+
+def test_open_breaker_while_another_thread_is_mid_write(
+    store: Store, wo_args: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    written, finish = threading.Event(), threading.Event()
+
+    def hold(_: dict[str, object]) -> None:
+        written.set()
+        assert finish.wait(10)
+
+    other = _service(store, on_after_write=hold)
+    caller = Principal(role="corporate_compliance", club_id="harbor")
+    with ThreadPoolExecutor(1) as pool:
+        delivery = pool.submit(other.create, dict(wo_args), principal=caller)
+        try:
+            assert written.wait(10)
+            resp, _, service = _run(monkeypatch, store, breaker_open=True)
+        finally:
+            finish.set()
+        result = delivery.result(10)
+    _assert_unknown(resp, service)
+
+    # Once that write is confirmed, the same request is replayed although the breaker is open.
+    resp, breaker, service = _run(monkeypatch, store, breaker_open=True)
+    assert resp.outcome == "work_order_created" and str(result["work_order_id"]) in resp.answer_text
+    assert _codes(resp) == {None} and all(r.deduplicated for r in resp.tool_results if r.tool_name == "create_work_order")
+    assert breaker.state == "open" and len(service.dlq) == service.calls == 0
+    assert len(other.writes) == 1 and service.writes == []
+
+
+def test_a_claim_taken_after_this_request_opened_the_breaker_is_still_seen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reviewed sequence: failures free the key, the breaker opens, another delivery claims it."""
+
+    class Contended(IdempotencyStore):
+        claims = 0
+
+        def claim(self, key: str, fingerprint: str):  # type: ignore[no-untyped-def]
+            self.claims += 1
+            if self.claims == agent_module.BREAKER_FAILURE_THRESHOLD + 1:
+                assert super().claim(key, fingerprint).status == "claimed"  # the other delivery
+            return super().claim(key, fingerprint)
+
+    resp, breaker, service = _run(monkeypatch, Contended(), breaker_open=False, case=OUTAGE)
+    assert breaker.state == "open" and service.calls == agent_module.BREAKER_FAILURE_THRESHOLD
+    # The first delivery gave up before anyone else claimed the key; only that one is queued.
+    codes = [r.error_code for r in resp.tool_results if r.tool_name == "create_work_order"]
+    assert codes == ["upstream_unavailable", "write_status_unknown", "write_status_unknown"]
+    assert len(service.dlq) == 1 and resp.outcome == "tool_error"
+    assert "nothing was written" not in resp.answer_text.lower() and "must reconcile" in resp.answer_text
+
+
+def test_open_breaker_with_an_unused_key_is_an_outage_and_nothing_was_written(
+    store: Store, wo_args: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resp, _, service = _run(monkeypatch, store, breaker_open=True)
+    assert resp.outcome == "work_order_deferred" and _codes(resp) == {"upstream_unavailable"}
+    assert "Nothing was written" in resp.answer_text and len(service.dlq) == resp.dlq_entries > 0
+    assert service.calls == 0 and service.writes == []
+    key = f"{wo_args['club_id']}:{wo_args['idempotency_key']}"
+    assert store.claim(key, request_fingerprint(wo_args)).status == "claimed", "no claim was left behind"

@@ -246,7 +246,7 @@ class TriageAgent:
             payload = args.model_dump()
             try:
                 outcome = retry_with_backoff(
-                    lambda: breaker.call(lambda: service.create(payload, principal=scope)),
+                    lambda: service.create(payload, principal=scope, breaker=breaker),
                     max_attempts=RETRY_MAX_ATTEMPTS,
                     base_delay_ms=RETRY_BASE_DELAY_MS,
                     seed=RNG_SEED,

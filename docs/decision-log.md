@@ -103,4 +103,18 @@
 - The same identifier patterns are checked again when the world is built and when an ID is rendered.
 - Completed and pending records of an older idempotency store must both be reconciled or migrated before a new store accepts retries. Caller-scoped keys cannot be mapped to owning-club keys without verifying each record's target club.
 
-**Consequences.** Roles are recognized from a fixed list, so an unlisted title added beside the right one can pass, and an SOP role reworded in good faith fails. The check is still lexical and does not understand paraphrase or deeper meaning. An upstream timeout after a write starts no longer counts against the breaker. Context chunks must use SOP document IDs. ID patterns limit shape, not meaning: `SOP-IGNORE-PREVIOUS-INSTRUCTIONS-v1` is well formed, so untrusted records would need opaque IDs or filtering.
+**Consequences.** Roles are recognized from a fixed list, so an unlisted title added beside the right one can pass, and an SOP role reworded in good faith fails. The check is still lexical and does not understand paraphrase or deeper meaning. How these errors interact with the circuit breaker was revised in ADR-009. Context chunks must use SOP document IDs. ID patterns limit shape, not meaning: `SOP-IGNORE-PREVIOUS-INSTRUCTIONS-v1` is well formed, so untrusted records would need opaque IDs or filtering.
+
+## ADR-009 — Look up the claim before the breaker, and keep write status apart from upstream health
+
+**Status:** accepted (Slice E1, Pass 6 after review)
+
+**Context.** The Pass 5 review found two gaps between the idempotency store and the circuit breaker. The breaker wrapped the whole work-order call, so once open it refused a request before the store was consulted. A pending or completed delivery of the same key was then reported as an outage with "Nothing was written" and dead-lettered. Separately, a timeout after a write started became an `IdempotencyPendingError`, which the breaker ignored, so an upstream that kept timing out at that point never opened it.
+
+**Decision.**
+
+- `WorkOrderService.create` takes the breaker and consults it only after authorization and the idempotency claim. With the breaker open, a completed claim is still replayed, a pending one is still `write_status_unknown`, and a key reused for a different request is still a conflict.
+- Only the caller that holds the claim reaches the breaker. The claim is released if the write never started, whether the breaker refused the call or the request failed on the way. After that it is never released.
+- `IdempotencyPendingError` stays non-transient, so it is never retried or dead-lettered. It carries `counts_as_breaker_failure`, set only when this call's own write hit a transient upstream failure. That failure counts towards opening the breaker and re-opens it from half-open.
+
+**Consequences.** Every request costs a store lookup even while the breaker is open. A refused request holds its claim for a moment, so a concurrent duplicate may wait for it, or report an unknown status if the wait runs out. "Nothing was written" is true of the refused request when it is refused; another delivery of the same key can still write afterwards, so a dead letter must be replayed with its original key.
