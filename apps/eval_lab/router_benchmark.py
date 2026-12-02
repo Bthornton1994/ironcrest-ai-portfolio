@@ -80,6 +80,7 @@ def run_tier(
             git_sha=prov.git_sha,
             dataset_version=prov.dataset_version,
             dataset_sha256=prov.dataset_sha256,
+            calibration_sha256=prov.calibration_sha256,
             config_hash=prov.config_hash,
             metadata={"git_dirty": prov.git_dirty, "defects": ",".join(sorted(defects)), "world": prov.world_fingerprint},
         )

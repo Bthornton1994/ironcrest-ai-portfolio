@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import threading
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from contracts.models import FaultSpec, MaintenanceIncident, Principal
+from contracts.models import ClubId, FaultSpec, MaintenanceIncident, Principal
 from policy_guard import (
     DeadLetterQueue,
+    IdempotencyClaim,
+    IdempotencyPendingError,
     IdempotencyStore,
     RateLimitError,
     SimClock,
@@ -23,6 +30,18 @@ class ClubScopeError(PermissionError):
     def __init__(self, principal: Principal, club_id: str):
         super().__init__(f"{principal.role}@{principal.club_id} may not access club '{club_id}'")
         self.club_id = club_id
+
+
+class AssetScopeError(ClubScopeError):
+    """The asset is unknown, or is not owned by the club the request names.
+
+    One error for both, without the real owner, so it does not reveal which assets other
+    clubs have.
+    """
+
+    def __init__(self, principal: Principal, club_id: str):
+        super().__init__(principal, club_id)
+        self.args = (f"asset is not registered to club '{club_id}'",)
 
 
 def require_club_scope(principal: Principal, club_id: str) -> None:
@@ -46,10 +65,11 @@ class IncidentStore:
         self.incidents: dict[str, MaintenanceIncident] = {}
         dup = incomplete = 0
         for record in deliveries:
-            if record.idempotency_key in self._seen:
+            key = f"{record.club_id}:{record.idempotency_key}"  # one club cannot suppress another's
+            if key in self._seen:
                 dup += 1
                 continue
-            self._seen.put(record.idempotency_key, record.incident_id)
+            self._seen.put(key, record.incident_id)
             self.incidents[record.incident_id] = record
             if self.missing_fields(record):
                 incomplete += 1
@@ -63,7 +83,8 @@ class IncidentStore:
         """Return the incident, or raise ``ClubScopeError`` if it belongs to another club.
 
         A missing id returns ``None``. Scope is checked against the stored record's club,
-        never against a club the caller supplies.
+        never against a club the caller supplies. Callers facing a user must answer both the
+        same way; otherwise the difference reveals which incidents other clubs have.
         """
         record = self.incidents.get(incident_id)
         if record is not None:
@@ -71,38 +92,75 @@ class IncidentStore:
         return record
 
 
+FINGERPRINT_FIELDS = ("club_id", "asset_id", "priority", "summary")
+
+
+def request_fingerprint(payload: Mapping[str, object]) -> str:
+    """Canonical SHA-256 of the fields that make two work-order requests the same request."""
+    blob = json.dumps({f: payload[f] for f in FINGERPRINT_FIELDS}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 @dataclass
 class WorkOrderService:
-    """Simulated work-order API. Idempotent by key unless the idempotency store is disabled.
+    """Simulated work-order API: scoped by club and asset ownership, idempotent by key.
 
-    Pass a shared ``SqliteIdempotencyStore`` to deduplicate across service instances and
-    restarts. Every write is club-scoped to the calling principal.
+    ``asset_clubs`` is the authoritative asset -> owning club registry (from
+    ``world.assets``); the club a payload names is only a claim checked against it. Keys are
+    scoped to the calling principal's club. Pass a shared ``SqliteIdempotencyStore`` to
+    deduplicate across service instances and restarts.
     """
 
     clock: SimClock
+    asset_clubs: Mapping[str, ClubId]
     fault: FaultSpec | None = None
     idempotency: IdempotencyStore | SqliteIdempotencyStore = field(default_factory=IdempotencyStore)
     writes: list[dict[str, object]] = field(default_factory=list)
     dlq: DeadLetterQueue = field(default_factory=DeadLetterQueue)
     calls: int = 0
+    pending_wait_s: float = 1.0  # real time to wait for a concurrent caller's claim
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def create(self, payload: dict[str, object], *, principal: Principal) -> dict[str, object]:
-        # Authorization first: a cross-club write is refused before any upstream call.
-        require_club_scope(principal, str(payload["club_id"]))
-        self.calls += 1
+        # Authorization first: refused before any upstream call or idempotency lookup.
+        club_id = str(payload["club_id"])
+        require_club_scope(principal, club_id)
+        if self.asset_clubs.get(str(payload["asset_id"])) != club_id:
+            raise AssetScopeError(principal, club_id)
+
         self.clock.advance(60.0)
-        kind = self.fault.kind if self.fault else None
-        if kind == "rate_limit_429" and self.calls <= self.fault.repeat:  # type: ignore[union-attr]
-            raise RateLimitError(retry_after_ms=self.fault.retry_after_ms)  # type: ignore[union-attr]
-        if kind in ("timeout", "circuit_breaker"):
-            self.clock.advance(2_000.0)
-            raise UpstreamTimeout("work-order API timed out after 2000 ms")
-        key = str(payload["idempotency_key"])
-        prior = self.idempotency.get(key)
-        if prior is not None:
-            return {**prior, "deduplicated": True}
-        record = {"work_order_id": f"WO-{len(self.writes) + 1:04d}", **payload}
-        self.writes.append(record)
-        result = {"work_order_id": record["work_order_id"], "deduplicated": False}
-        self.idempotency.put(key, result)
+        key = f"{principal.club_id}:{payload['idempotency_key']}"
+        claim = self._claim(key, request_fingerprint(payload))
+        if claim.status == "done":
+            return {**claim.result, "deduplicated": True}
+        try:
+            result = self._write(payload)
+        except BaseException:
+            self.idempotency.release(key, claim.token)
+            raise
+        # Outside the try: once the write happened, the claim must never be released.
+        self.idempotency.complete(key, claim.token, result)
         return result
+
+    def _claim(self, key: str, fingerprint: str) -> IdempotencyClaim:
+        deadline = time.monotonic() + self.pending_wait_s
+        while (claim := self.idempotency.claim(key, fingerprint)).status == "pending":
+            if time.monotonic() >= deadline:
+                raise IdempotencyPendingError("another delivery of this request is still in progress")
+            time.sleep(0.005)
+        return claim
+
+    def _write(self, payload: dict[str, object]) -> dict[str, object]:
+        with self._lock:
+            self.calls += 1
+            attempt = self.calls
+        if self.fault is not None:
+            if self.fault.kind == "rate_limit_429" and attempt <= self.fault.repeat:
+                raise RateLimitError(retry_after_ms=self.fault.retry_after_ms)
+            if self.fault.kind in ("timeout", "circuit_breaker"):
+                self.clock.advance(2_000.0)
+                raise UpstreamTimeout("work-order API timed out after 2000 ms")
+        with self._lock:
+            record = {"work_order_id": f"WO-{len(self.writes) + 1:04d}", **payload}
+            self.writes.append(record)
+        return {"work_order_id": record["work_order_id"], "deduplicated": False}

@@ -112,22 +112,23 @@ class ToolCallRequest(Strict):
     role: Role
 
 
+ToolErrorCode = Literal[
+    "unknown_tool",
+    "tool_not_allowed_for_role",
+    "principal_mismatch",
+    "forbidden_club_scope",
+    "schema_validation_error",
+    "not_found",
+    "idempotency_conflict",
+    "upstream_unavailable",
+]
+
+
 class ToolCallResult(Strict):
     tool_name: str
     ok: bool
     output: dict[str, Any] | None = None
-    error_code: (
-        Literal[
-            "unknown_tool",
-            "tool_not_allowed_for_role",
-            "principal_mismatch",
-            "forbidden_club_scope",
-            "schema_validation_error",
-            "not_found",
-            "upstream_unavailable",
-        ]
-        | None
-    ) = None
+    error_code: ToolErrorCode | None = None
     error_message: str | None = None
     deduplicated: bool = False
 

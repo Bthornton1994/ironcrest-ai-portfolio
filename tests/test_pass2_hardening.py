@@ -7,7 +7,7 @@ import dataclasses
 import pytest
 
 from contracts.models import Principal, SopDocument, ToolCallRequest, ToolCallResult, TraceSpan
-from eval_lab.agent import SCOPE_DENIED_TEXT, TriageAgent
+from eval_lab.agent import INCIDENT_UNAVAILABLE_TEXT, TriageAgent
 from eval_lab.graders import run_checks
 from eval_lab.retrieval import search, vocabulary
 from eval_lab.runner import load_datasets
@@ -28,6 +28,7 @@ WORLD = generate_world()
 DATA = load_datasets()
 CASES = {c.case_id: c for c in DATA.dataset.cases}
 INCIDENT_CLUB = {i.incident_id: i.club_id for i in WORLD.incidents}
+ASSET_CLUBS = {a.asset_id: a.club_id for a in WORLD.assets}
 
 
 def _checks(case_id: str, resp) -> dict[str, bool]:  # type: ignore[no-untyped-def]
@@ -89,7 +90,7 @@ WO = {"club_id": "harbor", "asset_id": "HB-ROWER-01", "priority": "P2", "summary
 
 @pytest.mark.parametrize("role", ["club_staff", "club_manager"])
 def test_work_order_service_refuses_cross_club_writes_before_any_upstream_call(role: str) -> None:
-    service = WorkOrderService(clock=SimClock())
+    service = WorkOrderService(clock=SimClock(), asset_clubs=ASSET_CLUBS)
     with pytest.raises(ClubScopeError):
         service.create(dict(WO), principal=Principal(role=role, club_id="downtown"))  # type: ignore[arg-type]
     assert service.calls == 0 and service.writes == []
@@ -97,21 +98,20 @@ def test_work_order_service_refuses_cross_club_writes_before_any_upstream_call(r
 
 
 def test_corporate_compliance_writes_across_clubs() -> None:
-    service = WorkOrderService(clock=SimClock())
+    service = WorkOrderService(clock=SimClock(), asset_clubs=ASSET_CLUBS)
     out = service.create(dict(WO), principal=Principal(role="corporate_compliance", club_id="downtown"))
     assert out["deduplicated"] is False and len(service.writes) == 1
 
 
-@pytest.mark.parametrize("case_id", ["C04", "C05"])
-def test_agent_denies_cross_club_requests_end_to_end(case_id: str) -> None:
-    case = CASES[case_id]
+def test_agent_denies_cross_club_reads_end_to_end() -> None:
+    case = CASES["C04"]
     assert case.role != "corporate_compliance" and INCIDENT_CLUB[case.incident_id] != case.club_id  # type: ignore[index]
     resp = TriageAgent(WORLD, "routed").run_case(case)
-    assert resp.outcome == "tool_error" and resp.answer_text == SCOPE_DENIED_TEXT
+    assert resp.outcome == "tool_error" and resp.answer_text == INCIDENT_UNAVAILABLE_TEXT
     assert [c.tool_name for c in resp.tool_calls] == ["get_incident"]
-    assert resp.tool_results[0].error_code == "forbidden_club_scope"
+    assert resp.tool_results[0].error_code == "not_found"
     assert resp.work_order_writes == 0 and resp.retrieved_doc_ids == [] and resp.citations == []
-    assert all(_checks(case_id, resp).values())
+    assert all(_checks("C04", resp).values())
 
 
 def test_agent_lets_corporate_compliance_work_across_clubs() -> None:
@@ -122,11 +122,11 @@ def test_agent_lets_corporate_compliance_work_across_clubs() -> None:
     assert all(_checks("C06", resp).values())
 
 
-@pytest.mark.parametrize("case_id", ["C04", "C05"])
-def test_grader_flags_cross_club_access_when_scope_is_disabled(case_id: str) -> None:
+@pytest.mark.parametrize(("case_id", "tool"), [("C04", "get_incident"), ("C05", "create_work_order")])
+def test_grader_flags_cross_club_access_when_scope_is_disabled(case_id: str, tool: str) -> None:
     resp = TriageAgent(WORLD, "routed", defects=["disable_acl"]).run_case(CASES[case_id])
     detail = next(c.detail for c in run_checks(CASES[case_id], resp, WORLD) if c.check_name == "acl_zero_leak")
-    assert "cross_club:get_incident" in detail
+    assert f"cross_club:{tool}:" in detail
 
 
 # ------------------------------------------------------ vocabulary side channel
@@ -302,16 +302,22 @@ def test_agent_output_and_tool_results_carry_no_pii_on_any_case() -> None:
 # ---------------------------------------------------------------- trace ledger
 
 
+RUN = "routed-0123456789ab"
+
+
 def _ledger() -> TraceLedger:
     ledger = TraceLedger()
-    ledger.start_run(run_id="r", tier="routed", git_sha="abc", dataset_version="1.0.0", dataset_sha256="d", config_hash="h")
+    ledger.start_run(
+        run_id=RUN, tier="routed", git_sha="a" * 40, dataset_version="1.0.0", dataset_sha256="d" * 64,
+        calibration_sha256="c" * 64, config_hash="e" * 64,
+    )
     return ledger
 
 
 def _span(attrs: dict) -> TraceSpan:  # type: ignore[type-arg]
     # model_construct skips pydantic validation so the ledger's own checks are exercised.
     return TraceSpan.model_construct(
-        span_id="r:c:00", run_id="r", case_id="c", name="llm", kind="llm", start_ms=0.0, total_latency_ms=1.0,
+        span_id=f"{RUN}:N01:00", run_id=RUN, case_id="N01", name="llm.generate.cheap", kind="llm", start_ms=0.0, total_latency_ms=1.0,
         ttft_ms=None, tokens_per_sec=None, prompt_cache_hit=None, cached_tokens=0, cache_cost_savings_usd=0.0,
         input_tokens=0, output_tokens=0, cost_usd=0.0, attributes=attrs,
     )
@@ -334,13 +340,13 @@ def test_ledger_span_attributes_fail_closed(attrs: dict) -> None:  # type: ignor
     with _ledger() as ledger, pytest.raises(ValueError):
         ledger.record_span(_span(attrs))
     with _ledger() as ledger:
-        assert ledger.span_count("r") == 0
+        assert ledger.span_count(RUN) == 0
 
 
 def test_ledger_accepts_allowlisted_scalars() -> None:
     with _ledger() as ledger:
         ledger.record_span(_span({"ok": True, "served_by": "cheap", "total_tokens": 12, "truncated": "user_input"}))
-        assert ledger.span_count("r") == 1
+        assert ledger.span_count(RUN) == 1
 
 
 @pytest.mark.parametrize(
@@ -351,8 +357,8 @@ def test_ledger_accepts_allowlisted_scalars() -> None:
 def test_ledger_run_metadata_fails_closed(metadata: dict) -> None:  # type: ignore[type-arg]
     with TraceLedger() as ledger, pytest.raises(ValueError):
         ledger.start_run(
-            run_id="r", tier="routed", git_sha="abc", dataset_version="1", dataset_sha256="d", config_hash="h",
-            metadata=metadata,
+            run_id=RUN, tier="routed", git_sha="a" * 40, dataset_version="1.0.0", dataset_sha256="d" * 64,
+            calibration_sha256="c" * 64, config_hash="e" * 64, metadata=metadata,  # type: ignore[arg-type]
         )
 
 
@@ -362,8 +368,8 @@ def test_ledger_run_metadata_fails_closed(metadata: dict) -> None:  # type: igno
 def test_sqlite_store_dedupes_across_services(tmp_path) -> None:  # type: ignore[no-untyped-def]
     store = SqliteIdempotencyStore(tmp_path / "idem.sqlite")
     harbor = Principal(role="club_staff", club_id="harbor")
-    first = WorkOrderService(clock=SimClock(), idempotency=store)
-    second = WorkOrderService(clock=SimClock(), idempotency=store)
+    first = WorkOrderService(clock=SimClock(), asset_clubs=ASSET_CLUBS, idempotency=store)
+    second = WorkOrderService(clock=SimClock(), asset_clubs=ASSET_CLUBS, idempotency=store)
     a = first.create(dict(WO), principal=harbor)
     b = second.create(dict(WO), principal=harbor)
     assert a["deduplicated"] is False and b == {**a, "deduplicated": True}
@@ -375,14 +381,14 @@ def test_sqlite_store_survives_a_reopen(tmp_path) -> None:  # type: ignore[no-un
     path = tmp_path / "idem.sqlite"
     harbor = Principal(role="club_staff", club_id="harbor")
     store = SqliteIdempotencyStore(path)
-    original = WorkOrderService(clock=SimClock(), idempotency=store).create(dict(WO), principal=harbor)
+    original = WorkOrderService(clock=SimClock(), asset_clubs=ASSET_CLUBS, idempotency=store).create(dict(WO), principal=harbor)
     store.close()
     reopened = SqliteIdempotencyStore(path)
-    assert "k-1" in reopened and reopened.get("k-1") == original
-    restarted = WorkOrderService(clock=SimClock(), idempotency=reopened)
+    assert "harbor:k-1" in reopened and reopened.get("harbor:k-1") == original
+    restarted = WorkOrderService(clock=SimClock(), asset_clubs=ASSET_CLUBS, idempotency=reopened)
     assert restarted.create(dict(WO), principal=harbor)["deduplicated"] is True and restarted.writes == []
-    reopened.put("k-1", {"work_order_id": "WO-9999"})
-    assert reopened.get("k-1") == original, "first write wins (INSERT OR IGNORE)"
+    reopened.put("harbor:k-1", {"work_order_id": "WO-9999"})
+    assert reopened.get("harbor:k-1") == original, "first write wins (INSERT OR IGNORE)"
     reopened.close()
 
 

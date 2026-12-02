@@ -8,12 +8,13 @@
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS runs (
-    run_id          TEXT PRIMARY KEY,
+    run_id          TEXT PRIMARY KEY CHECK (run_id ~ '^(cheap|mid|frontier|routed)-[0-9a-f]{12}$'),
     tier            TEXT NOT NULL CHECK (tier IN ('cheap', 'mid', 'frontier', 'routed')),
-    git_sha         TEXT NOT NULL,
-    dataset_version TEXT NOT NULL,
-    dataset_sha256  CHAR(64) NOT NULL,
-    config_hash     CHAR(64) NOT NULL,
+    git_sha         TEXT NOT NULL CHECK (git_sha ~ '^([0-9a-f]{40}|unknown)$'),
+    dataset_version TEXT NOT NULL CHECK (dataset_version ~ '^[0-9]{1,4}[.][0-9]{1,4}[.][0-9]{1,4}$'),
+    dataset_sha256  TEXT NOT NULL CHECK (dataset_sha256 ~ '^[0-9a-f]{64}$'),
+    calibration_sha256 TEXT NOT NULL CHECK (calibration_sha256 ~ '^[0-9a-f]{64}$'),
+    config_hash     TEXT NOT NULL CHECK (config_hash ~ '^[0-9a-f]{64}$'),
     synthetic       BOOLEAN NOT NULL DEFAULT TRUE CHECK (synthetic),
     metadata        JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -37,7 +38,8 @@ CREATE TABLE IF NOT EXISTS spans (
     cost_usd               NUMERIC(14, 10) NOT NULL DEFAULT 0,
     attributes             JSONB NOT NULL DEFAULT '{}'::jsonb,
     -- Mirrors trace_ledger.SPAN_ATTRIBUTE_ALLOWLIST (fail closed): only allowlisted keys may
-    -- appear. Value types and string lengths are enforced by the application layer.
+    -- appear. Attribute and metadata values, span ids, case ids and span names are checked by
+    -- the application layer (packages/trace_ledger), not by this schema.
     CONSTRAINT spans_attribute_allowlist CHECK (
         jsonb_typeof(attributes) = 'object'
         AND (attributes - ARRAY['ok', 'dedup', 'error_code', 'served_by', 'total_tokens', 'truncated', 'visible_output_tokens']) = '{}'::jsonb

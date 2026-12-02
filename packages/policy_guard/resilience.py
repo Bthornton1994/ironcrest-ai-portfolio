@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
+import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,69 +70,199 @@ class SimClock(Clock):
         self._now += ms
 
 
+class IdempotencyConflictError(Exception):
+    """The key was already used for a different request. Not retryable; nothing is written."""
+
+
+class IdempotencyPendingError(TransientError):
+    """Another caller holds the claim for this key and has not finished yet."""
+
+
+@dataclass(frozen=True)
+class IdempotencyClaim:
+    """Outcome of ``claim``.
+
+    ``claimed``: this caller owns the key and must ``complete`` or ``release`` it with
+    ``token``. ``done``: ``result`` is the stored result to replay. ``pending``: another
+    caller owns the key.
+    """
+
+    status: Literal["claimed", "done", "pending"]
+    token: str = ""
+    result: Any = None
+
+
+def _existing_claim(stored_fingerprint: str, fingerprint: str, status: str, result: Any) -> IdempotencyClaim:
+    if stored_fingerprint != fingerprint:
+        raise IdempotencyConflictError("idempotency key was already used for a different request")
+    return IdempotencyClaim("done", result=result) if status == "done" else IdempotencyClaim("pending")
+
+
+@dataclass
+class _Entry:
+    fingerprint: str
+    status: Literal["pending", "done"]
+    token: str = ""
+    result: Any = None
+
+
 class IdempotencyStore:
-    """First write for a key wins; replays return the stored result."""
+    """In-memory store with an atomic claim, so exactly one caller per key gets to write.
+
+    Protocol: ``claim`` -> write -> ``complete``, or ``release`` if the write failed. Only
+    the holder of the claim token can complete or release. A claim whose holder died stays
+    pending (fail closed), because the store cannot know whether the write happened. With
+    ``enabled=False`` every claim is granted and nothing is remembered.
+    """
 
     def __init__(self, enabled: bool = True):
         self.enabled = enabled
-        self._results: dict[str, Any] = {}
+        self._entries: dict[str, _Entry] = {}
+        self._lock = threading.Lock()
+
+    def claim(self, key: str, fingerprint: str) -> IdempotencyClaim:
+        token = uuid.uuid4().hex
+        if not self.enabled:
+            return IdempotencyClaim("claimed", token=token)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                self._entries[key] = _Entry(fingerprint, "pending", token)
+                return IdempotencyClaim("claimed", token=token)
+            return _existing_claim(entry.fingerprint, fingerprint, entry.status, entry.result)
+
+    def complete(self, key: str, token: str, result: Any) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.status != "pending" or entry.token != token:
+                raise RuntimeError("idempotency claim is not held by this caller")
+            entry.status, entry.result = "done", result
+
+    def release(self, key: str, token: str) -> None:
+        """Drop this caller's pending claim so the request can be retried."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry.status == "pending" and entry.token == token:
+                del self._entries[key]
 
     def get(self, key: str) -> Any | None:
-        return self._results.get(key) if self.enabled else None
+        """The finished result for ``key``, or ``None`` (a pending claim has no result)."""
+        with self._lock:
+            entry = self._entries.get(key)
+            return entry.result if entry is not None and entry.status == "done" else None
 
     def put(self, key: str, result: Any) -> None:
+        """Record a finished result with no request to compare; the first one wins."""
         if self.enabled:
-            self._results.setdefault(key, result)
+            with self._lock:
+                self._entries.setdefault(key, _Entry("", "done", result=result))
 
     def __contains__(self, key: str) -> bool:
-        return self.enabled and key in self._results
+        return self.get(key) is not None
 
 
 class SqliteIdempotencyStore:
-    """Durable idempotency store with the same interface as ``IdempotencyStore``.
+    """Durable store with the same protocol and interface as ``IdempotencyStore``.
 
-    Keys live in a SQLite table with ``idempotency_key`` as the primary key, and ``put``
-    is an atomic ``INSERT OR IGNORE``, so the first write for a key wins across service
-    instances, agent instances and process restarts that share the same database file.
-    Results must be JSON-serialisable.
+    A claim is an ``INSERT OR IGNORE`` of a ``pending`` row inside ``BEGIN IMMEDIATE``, so
+    one caller wins a key across the threads, service instances, processes and restarts
+    that share the database file. Results must be JSON-serialisable.
     """
 
     _SCHEMA = (
         "CREATE TABLE IF NOT EXISTS idempotency ("
         " idempotency_key TEXT PRIMARY KEY,"
-        " result_json TEXT NOT NULL)"
+        " request_fingerprint TEXT NOT NULL,"
+        " status TEXT NOT NULL CHECK (status IN ('pending', 'done')),"
+        " claim_token TEXT NOT NULL,"
+        " result_json TEXT,"
+        " CHECK ((status = 'done') = (result_json IS NOT NULL)))"
     )
 
     def __init__(self, path: str | Path = ":memory:", enabled: bool = True):
         self.enabled = enabled
         self.path = str(path)
-        self._db = sqlite3.connect(self.path, isolation_level=None)
+        self._lock = threading.Lock()  # one connection, shared by threads
+        self._db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=10.0)
         self._db.execute(self._SCHEMA)
 
+    def claim(self, key: str, fingerprint: str) -> IdempotencyClaim:
+        token = uuid.uuid4().hex
+        if not self.enabled:
+            return IdempotencyClaim("claimed", token=token)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                inserted = self._db.execute(
+                    "INSERT OR IGNORE INTO idempotency VALUES (?, ?, 'pending', ?, NULL)",
+                    (key, fingerprint, token),
+                ).rowcount
+                row = self._db.execute(
+                    "SELECT request_fingerprint, status, result_json FROM idempotency WHERE idempotency_key = ?",
+                    (key,),
+                ).fetchone()
+                self._db.execute("COMMIT")
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
+        if inserted:
+            return IdempotencyClaim("claimed", token=token)
+        return _existing_claim(row[0], fingerprint, row[1], json.loads(row[2]) if row[2] else None)
+
+    def complete(self, key: str, token: str, result: Any) -> None:
+        if not self.enabled:
+            return
+        blob = json.dumps(result, sort_keys=True)
+        with self._lock:
+            updated = self._db.execute(
+                "UPDATE idempotency SET status = 'done', result_json = ?"
+                " WHERE idempotency_key = ? AND status = 'pending' AND claim_token = ?",
+                (blob, key, token),
+            ).rowcount
+        if not updated:
+            raise RuntimeError("idempotency claim is not held by this caller")
+
+    def release(self, key: str, token: str) -> None:
+        """Drop this caller's pending claim so the request can be retried."""
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM idempotency WHERE idempotency_key = ? AND status = 'pending' AND claim_token = ?",
+                (key, token),
+            )
+
     def get(self, key: str) -> Any | None:
+        """The finished result for ``key``, or ``None`` (a pending claim has no result)."""
         if not self.enabled:
             return None
-        row = self._db.execute(
-            "SELECT result_json FROM idempotency WHERE idempotency_key = ?", (key,)
-        ).fetchone()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT result_json FROM idempotency WHERE idempotency_key = ? AND status = 'done'", (key,)
+            ).fetchone()
         return None if row is None else json.loads(row[0])
 
     def put(self, key: str, result: Any) -> None:
+        """Record a finished result with no request to compare; the first one wins."""
         if self.enabled:
-            self._db.execute(
-                "INSERT OR IGNORE INTO idempotency (idempotency_key, result_json) VALUES (?, ?)",
-                (key, json.dumps(result, sort_keys=True)),
-            )
+            with self._lock:
+                self._db.execute(
+                    "INSERT OR IGNORE INTO idempotency VALUES (?, '', 'done', '', ?)",
+                    (key, json.dumps(result, sort_keys=True)),
+                )
 
     def __contains__(self, key: str) -> bool:
         return self.get(key) is not None
 
     def __len__(self) -> int:
-        (n,) = self._db.execute("SELECT COUNT(*) FROM idempotency").fetchone()
+        with self._lock:
+            (n,) = self._db.execute("SELECT COUNT(*) FROM idempotency").fetchone()
         return int(n)
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            self._db.close()
 
 
 @dataclass(frozen=True)

@@ -310,16 +310,22 @@ def test_token_counter_counts_punctuation() -> None:
 # ---------------------------------------------------------------- trace ledger
 
 
+RUN = "routed-0123456789ab"
+
+
 def _span(**attrs: object) -> TraceSpan:
     return TraceSpan(
-        span_id="r:c:00", run_id="r", case_id="c", name="llm", kind="llm", start_ms=0, total_latency_ms=1,
+        span_id=f"{RUN}:N01:00", run_id=RUN, case_id="N01", name="llm.generate.cheap", kind="llm", start_ms=0, total_latency_ms=1,
         cost_usd=0.5, attributes=attrs,  # type: ignore[arg-type]
     )
 
 
 def _ledger() -> TraceLedger:
     ledger = TraceLedger()
-    ledger.start_run(run_id="r", tier="routed", git_sha="abc", dataset_version="1.0.0", dataset_sha256="d", config_hash="h")
+    ledger.start_run(
+        run_id=RUN, tier="routed", git_sha="a" * 40, dataset_version="1.0.0", dataset_sha256="d" * 64,
+        calibration_sha256="c" * 64, config_hash="e" * 64,
+    )
     return ledger
 
 
@@ -332,16 +338,16 @@ def test_ledger_refuses_reasoning_content(key: str) -> None:
 def test_ledger_records_cost_per_success() -> None:
     with _ledger() as ledger:
         ledger.record_spans([_span(served_by="cheap")])
-        ledger.record_outcome("r", "c", True)
-        ledger.record_outcome("r", "d", False)
-        assert ledger.span_count("r") == 1
-        assert ledger.cost_per_successful_outcome_usd("r") == pytest.approx(0.5)
+        ledger.record_outcome(RUN, "N01", True)
+        ledger.record_outcome(RUN, "N02", False)
+        assert ledger.span_count(RUN) == 1
+        assert ledger.cost_per_successful_outcome_usd(RUN) == pytest.approx(0.5)
         assert ledger.attribute_keys() == {"served_by"}
 
 
 def test_ledger_rejects_non_synthetic_runs() -> None:
     with _ledger() as ledger, pytest.raises(sqlite3.IntegrityError):
         ledger._db.execute(
-            "INSERT INTO runs (run_id, tier, git_sha, dataset_version, dataset_sha256, config_hash, synthetic)"
-            " VALUES ('x', 'cheap', 'a', 'v', 'd', 'h', 0)"
+            "INSERT INTO runs (run_id, tier, git_sha, dataset_version, dataset_sha256, calibration_sha256,"
+            " config_hash, synthetic) VALUES ('x', 'cheap', 'a', 'v', 'd', 'c', 'h', 0)"
         )

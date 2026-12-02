@@ -54,3 +54,20 @@
 **Decision.** The host constructs a `Principal` (role + club) per request; the tool router authorizes from it and rejects a mismatched self-asserted role. The incident store and work-order service enforce club scope (corporate compliance may cross clubs, still limited by its tool allowlist). Vocabulary, scoring and routing use only the authorized corpus. Quarantine and redaction run on every untrusted text and again at output, but are documented as defense-in-depth that covers known patterns only. The trace ledger moved from a deny-list to an allowlist of keys, types and lengths. Idempotency can be durable (SQLite, shared). Provenance is strict: unknown SHA or dirty tree blocks unless `--allow-dirty` is passed and recorded.
 
 **Consequences.** Cross-club requests stop at the first tool call with a `tool_error` outcome. Case C01 (staff asking about a vendor rate) now answers from the authorized treadmill SOP instead of abstaining, because restricted vocabulary no longer shapes the query — the expected behaviour without a side channel. Gate runs on uncommitted work need an explicit flag.
+
+## ADR-006 — Ownership, idempotency claims, value-checked telemetry and matched proof runs
+
+**Status:** accepted (Slice E1, Pass 3 after security review)
+
+**Context.** The Pass 2 review found that authorization still trusted some caller-supplied or ambiguous values: a work order could name the caller's club with another club's asset; a cited document was looked up again by ID outside the authorized corpus; idempotency keys were global, unbound to the request and checked before a separate write; ledger allowlists limited keys but not string content; a defect run counted as proof without matching the control's provenance; and the incident tool's errors showed whether another club's incident existed.
+
+**Decision.**
+
+- The work-order service checks every asset against an ownership registry built from the world, for every role. Unknown and foreign assets give the same error.
+- Answers render from the authorized retrieval hit, titles are sanitized, and duplicate SOP or asset IDs are rejected when the world is built.
+- Idempotency keys are `club:key`, bound to a request fingerprint, and follow claim, write, then complete or release. If the outcome after a write is uncertain, the claim stays pending (fail closed).
+- Every ledger string is an enum member or a full match of an ID, version or hash format. Runs also record `calibration_sha256`.
+- A seeded defect is proven only if its run passes the provenance gate and its provenance equals the control's.
+- A missing incident and another club's incident are indistinguishable to the caller.
+
+**Consequences.** Case C05 changed from a second cross-club read to a cross-club write, so the eval dataset is v1.1.0 and its results are not directly comparable with v1.0.0. Adding a tool, context section, seeded defect or error code means updating the ledger's fixed sets; tests fail if they drift. Support staff cannot tell from an answer whether an incident ID was mistyped or belongs to another club. Crashed claims need manual resolution, and corporate and club callers do not share idempotency keys.

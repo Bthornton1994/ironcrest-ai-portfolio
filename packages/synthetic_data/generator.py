@@ -294,6 +294,17 @@ class SyntheticWorld:
         default="Ironcrest Athletic data is 100% synthetic / fictional (seed 20261201)."
     )
 
+    def __post_init__(self) -> None:
+        # These ids drive authorization (document ACL, asset ownership). With a duplicate,
+        # whichever record a lookup found first would decide access.
+        for label, ids in (
+            ("SOP doc_id", [d.doc_id for d in self.sops]),
+            ("asset_id", [a.asset_id for a in self.assets]),
+        ):
+            duplicates = sorted({i for i in ids if ids.count(i) > 1})
+            if duplicates:
+                raise ValueError(f"duplicate {label}: {duplicates}")
+
     def sop(self, doc_id: str) -> SopDocument:
         for doc in self.sops:
             if doc.doc_id == doc_id:

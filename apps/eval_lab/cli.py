@@ -60,13 +60,25 @@ def prove_gates(*, allow_dirty: bool = False) -> tuple[bool, list[dict[str, obje
             for r in report.runs[CANDIDATE_TIER].results
             if any(c.check_name == check and not c.passed for c in r.checks)
         )
-        proven = report.overall == "fail" and hard.status == "fail" and bool(caught)
+        # A defect run proves something about this commit and data only if its own provenance
+        # passes and is exactly the control's.
+        provenance_gate = next(g.status for g in report.gates if g.gate == "provenance")
+        provenance_match = asdict(report.provenance) == asdict(control.provenance)
+        proven = (
+            report.overall == "fail"
+            and hard.status == "fail"
+            and bool(caught)
+            and provenance_gate == "pass"
+            and provenance_match
+        )
         all_ok = all_ok and proven
         rows.append(
             {
                 "defect": defect,
                 "overall": report.overall,
                 "expected": "fail",
+                "provenance_gate": provenance_gate,
+                "provenance_match": provenance_match,
                 "hard_invariants_gate": hard.status,
                 "catching_check": check,
                 "cases_caught": caught,
@@ -87,6 +99,7 @@ def cmd_prove_gates(args: argparse.Namespace) -> int:
         extra = ""
         if "catching_check" in row:
             extra = f" via {row['catching_check']} on {len(row['cases_caught'])} case(s) {row['cases_caught']}"  # type: ignore[arg-type]
+            extra += f"; provenance gate={row['provenance_gate']} match={row['provenance_match']}"
         print(f"{mark:<10} {row['defect']}: overall={row['overall']} (expected {row['expected']}){extra}")
     if args.output_dir:
         out = Path(args.output_dir)

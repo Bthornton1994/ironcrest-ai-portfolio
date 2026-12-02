@@ -64,7 +64,7 @@ def test_committed_datasets_match_the_builder() -> None:
 
 def test_eval_dataset_shape() -> None:
     ds = DATA.dataset
-    assert ds.version == "1.0.0" and len(ds.cases) == 48
+    assert ds.version == "1.1.0" and len(ds.cases) == 48
     assert Counter(c.category for c in ds.cases) == {
         "normal": 14,
         "abstention": 8,
@@ -247,15 +247,16 @@ def test_cli_run_writes_stamped_artifacts(tmp_path: Path, capsys: pytest.Capture
     results = json.loads((out / "results.json").read_text(encoding="utf-8"))
     assert results["synthetic"] is True and results["overall_gate"] == "pass"
     prov = results["provenance"]
-    assert prov["dataset_version"] == "1.0.0" and prov["dataset_sha256"] == DATA.eval_sha256
+    assert prov["dataset_version"] == "1.1.0" and prov["dataset_sha256"] == DATA.eval_sha256
     assert prov["config_hash"] == config_hash() and prov["git_sha"] == FAKE_SHA and prov["git_dirty"] is False
     assert prov["calibration_sha256"] == DATA.calibration_sha256
     assert set(results["tiers"]) == {"cheap", "mid", "frontier", "routed"}
 
     with closing(sqlite3.connect(out / "trace_ledger.sqlite")) as db:
-        runs = db.execute("SELECT tier, git_sha, dataset_version, dataset_sha256, config_hash, synthetic FROM runs").fetchall()
+        runs = db.execute("SELECT tier, git_sha, dataset_version, dataset_sha256, config_hash, synthetic, calibration_sha256 FROM runs").fetchall()
         assert {r[0] for r in runs} == {"cheap", "mid", "frontier", "routed"}
         assert all(r[1] == prov["git_sha"] and r[3] == DATA.eval_sha256 and r[4] == config_hash() and r[5] == 1 for r in runs)
+        assert all(r[6] == DATA.calibration_sha256 for r in runs)
         (n_outcomes,) = db.execute("SELECT COUNT(*) FROM outcomes").fetchone()
         assert n_outcomes == 4 * 48
         (n_spans,) = db.execute("SELECT COUNT(*) FROM spans").fetchone()
@@ -274,9 +275,10 @@ def test_cli_prove_gates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     stamp = proof["provenance"]
     assert stamp["git_sha"] == FAKE_SHA and stamp["git_dirty"] is False and stamp["allow_dirty"] is False
     assert stamp["provenance_gate"] == "pass"
-    assert stamp["dataset_version"] == "1.0.0" and stamp["dataset_sha256"] == DATA.eval_sha256
+    assert stamp["dataset_version"] == "1.1.0" and stamp["dataset_sha256"] == DATA.eval_sha256
     assert stamp["calibration_sha256"] == DATA.calibration_sha256 and stamp["config_hash"] == config_hash()
     assert stamp["world_fingerprint"]
+    assert all(r["provenance_gate"] == "pass" and r["provenance_match"] is True for r in proof["rows"][1:])
 
 
 # --------------------------------------------------------- strict git provenance
