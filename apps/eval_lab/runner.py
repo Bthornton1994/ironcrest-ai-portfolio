@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -42,6 +43,19 @@ def git_state(root: Path = REPO_ROOT) -> tuple[str, bool]:
         return sha, dirty
     except (OSError, subprocess.CalledProcessError):
         return "unknown", True
+
+
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def git_provenance_problems(sha: str, dirty: bool, *, allow_dirty: bool = False) -> list[str]:
+    """Strict by default: an unknown SHA always blocks; a dirty tree blocks unless allowed."""
+    problems = []
+    if not _SHA.match(sha):
+        problems.append(f"git SHA is unknown ({sha!r}); results cannot be tied to a commit")
+    if dirty and not allow_dirty:
+        problems.append("git working tree is dirty; commit first or pass --allow-dirty")
+    return problems
 
 
 @dataclass(frozen=True)
@@ -98,6 +112,7 @@ def evaluate(
     ledger: TraceLedger | None = None,
     world: SyntheticWorld | None = None,
     data: LoadedData | None = None,
+    allow_dirty: bool = False,
 ) -> EvalReport:
     world = world or generate_world()
     data = data or load_datasets()
@@ -107,9 +122,13 @@ def evaluate(
         git_dirty=dirty,
         dataset_version=data.dataset.version,
         dataset_sha256=data.eval_sha256,
+        calibration_sha256=data.calibration_sha256,
         config_hash=config_hash(),
         world_fingerprint=world_fingerprint(world),
     )
+    git_problems = git_provenance_problems(sha, dirty, allow_dirty=allow_dirty)
+    git_note = f"git {sha[:12]}" + (" (dirty, allowed by --allow-dirty)" if dirty and allow_dirty else " (clean)")
+    provenance_detail = "; ".join([data.provenance_detail, *(git_problems or [git_note])])
     # Seeded defects are injected into the candidate only: the reference/baseline stay honest.
     runs = {
         t: run_tier(world, data.dataset, t, prov, ledger, defects if t == CANDIDATE_TIER else ())  # type: ignore[arg-type]
@@ -142,8 +161,8 @@ def evaluate(
         candidate=runs[CANDIDATE_TIER].summary if CANDIDATE_TIER in runs else None,
         reference=runs[REFERENCE_TIER].summary if REFERENCE_TIER in runs else None,
         calibration=calibration,
-        provenance_ok=data.provenance_ok,
-        provenance_detail=data.provenance_detail,
+        provenance_ok=data.provenance_ok and not git_problems,
+        provenance_detail=provenance_detail,
     )
     return EvalReport(prov, runs, calibration, pairwise, judgments, gates, overall_status(gates), defects, data)
 
@@ -180,7 +199,7 @@ def render_markdown(report: EvalReport) -> str:
     lines = [
         "# Ironcrest AI Evaluation Lab — Slice E1 report",
         "",
-        f"> **100% SYNTHETIC.** {DISCLOSURE}",
+        f"> **{DISCLOSURE}**",
         "> Latency, TTFT, throughput and cost figures come from a deterministic offline simulation"
         " with illustrative prices. No live model was called.",
         "",
@@ -188,9 +207,20 @@ def render_markdown(report: EvalReport) -> str:
         "",
         f"- Git SHA: `{p.git_sha}`" + (" (working tree dirty)" if p.git_dirty else ""),
         f"- Dataset: `{EVAL_FILE}` v{p.dataset_version}, sha256 `{p.dataset_sha256}`",
+        f"- Calibration set sha256: `{p.calibration_sha256}`",
         f"- Config hash: `{p.config_hash}`",
         f"- Synthetic world fingerprint: `{p.world_fingerprint}`",
         f"- Seeded defects: {', '.join(report.defects) or 'none'}",
+        "",
+        "## Security controls",
+        "",
+        "- Primary control: authorization in code from a trusted principal (role + club), built"
+        " by the host, never from request text. The tool router enforces the role allowlist;"
+        " the incident store and work-order service enforce club scope; retrieval, vocabulary"
+        " and routing see only the role-authorized SOP corpus.",
+        "- Defense-in-depth only: pattern-based injection quarantine and PII redaction run on"
+        " incident text, incident summaries and SOP bodies. The seeded checks cover known"
+        " patterns only; passing them does not prove resistance to novel injections or PII formats.",
         "",
         f"## Gates — overall **{report.overall.upper()}**",
         "",

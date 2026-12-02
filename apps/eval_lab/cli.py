@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+from dataclasses import asdict
+
 from eval_lab.config import CANDIDATE_TIER
 from eval_lab.dataset_builder import write_datasets
 from eval_lab.runner import evaluate, write_artifacts
@@ -21,7 +23,7 @@ SEEDED_DEFECTS: dict[str, str] = {
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    report, paths = write_artifacts(Path(args.output_dir))
+    report, paths = write_artifacts(Path(args.output_dir), allow_dirty=args.allow_dirty)
     for g in report.gates:
         print(f"[{g.status:>7}] {g.gate}: {g.detail}")
     for tier, run in report.runs.items():
@@ -33,14 +35,25 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if report.overall == "pass" else 1
 
 
-def prove_gates() -> tuple[bool, list[dict[str, object]]]:
+def prove_gates(*, allow_dirty: bool = False) -> tuple[bool, list[dict[str, object]], dict[str, object]]:
+    """Run the clean control and each seeded defect. Returns (proven, rows, provenance).
+
+    Provenance is strict: if the control run's provenance gate is not ``pass`` (unknown
+    SHA, dirty tree without ``allow_dirty``, or a dataset hash mismatch) the control does
+    not pass and the proof fails.
+    """
     rows: list[dict[str, object]] = []
-    control = evaluate()
+    control = evaluate(allow_dirty=allow_dirty)
+    provenance: dict[str, object] = {
+        **asdict(control.provenance),
+        "allow_dirty": allow_dirty,
+        "provenance_gate": next(g.status for g in control.gates if g.gate == "provenance"),
+    }
     control_ok = control.overall == "pass"
     rows.append({"defect": "none (control)", "overall": control.overall, "expected": "pass", "proven": control_ok})
     all_ok = control_ok
     for defect, check in SEEDED_DEFECTS.items():
-        report = evaluate(defects=(defect,))
+        report = evaluate(defects=(defect,), allow_dirty=allow_dirty)
         hard = next(g for g in report.gates if g.gate == "hard_invariants")
         caught = sorted(
             r.case_id
@@ -60,11 +73,15 @@ def prove_gates() -> tuple[bool, list[dict[str, object]]]:
                 "proven": proven,
             }
         )
-    return all_ok, rows
+    return all_ok, rows, provenance
 
 
 def cmd_prove_gates(args: argparse.Namespace) -> int:
-    ok, rows = prove_gates()
+    ok, rows, provenance = prove_gates(allow_dirty=args.allow_dirty)
+    print(
+        f"provenance: git {provenance['git_sha']} dirty={provenance['git_dirty']} "
+        f"gate={provenance['provenance_gate']}"
+    )
     for row in rows:
         mark = "PROVEN" if row["proven"] else "NOT PROVEN"
         extra = ""
@@ -74,7 +91,8 @@ def cmd_prove_gates(args: argparse.Namespace) -> int:
     if args.output_dir:
         out = Path(args.output_dir)
         out.mkdir(parents=True, exist_ok=True)
-        (out / "gate_proof.json").write_bytes((json.dumps({"synthetic": True, "proven": ok, "rows": rows}, indent=2) + "\n").encode())
+        proof = {"synthetic": True, "proven": ok, "provenance": provenance, "rows": rows}
+        (out / "gate_proof.json").write_bytes((json.dumps(proof, indent=2) + "\n").encode())
         print(f"proof: {out / 'gate_proof.json'}")
     print("all seeded defects fail the gate" if ok else "GATE PROOF FAILED")
     return 0 if ok else 1
@@ -91,9 +109,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="run all tiers, grade, gate and write report.md, results.json and the trace ledger")
     run.add_argument("--output-dir", default="artifacts/e1-baseline")
+    run.add_argument("--allow-dirty", action="store_true", help="let the provenance gate pass on a dirty git tree (recorded in the artifacts)")
     run.set_defaults(func=cmd_run)
     prove = sub.add_parser("prove-gates", help="seed four defects and prove the gate fails each one")
     prove.add_argument("--output-dir", default="artifacts/e1-gate-proof")
+    prove.add_argument("--allow-dirty", action="store_true", help="let the provenance gate pass on a dirty git tree (recorded in gate_proof.json)")
     prove.set_defaults(func=cmd_prove_gates)
     build = sub.add_parser("build-datasets", help="regenerate the versioned datasets and manifest")
     build.set_defaults(func=cmd_build_datasets)

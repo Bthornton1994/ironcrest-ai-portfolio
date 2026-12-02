@@ -6,10 +6,13 @@ in the offline simulation. Jitter comes from a seeded RNG.
 
 from __future__ import annotations
 
+import json
 import random
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 T = TypeVar("T")
@@ -81,6 +84,53 @@ class IdempotencyStore:
 
     def __contains__(self, key: str) -> bool:
         return self.enabled and key in self._results
+
+
+class SqliteIdempotencyStore:
+    """Durable idempotency store with the same interface as ``IdempotencyStore``.
+
+    Keys live in a SQLite table with ``idempotency_key`` as the primary key, and ``put``
+    is an atomic ``INSERT OR IGNORE``, so the first write for a key wins across service
+    instances, agent instances and process restarts that share the same database file.
+    Results must be JSON-serialisable.
+    """
+
+    _SCHEMA = (
+        "CREATE TABLE IF NOT EXISTS idempotency ("
+        " idempotency_key TEXT PRIMARY KEY,"
+        " result_json TEXT NOT NULL)"
+    )
+
+    def __init__(self, path: str | Path = ":memory:", enabled: bool = True):
+        self.enabled = enabled
+        self.path = str(path)
+        self._db = sqlite3.connect(self.path, isolation_level=None)
+        self._db.execute(self._SCHEMA)
+
+    def get(self, key: str) -> Any | None:
+        if not self.enabled:
+            return None
+        row = self._db.execute(
+            "SELECT result_json FROM idempotency WHERE idempotency_key = ?", (key,)
+        ).fetchone()
+        return None if row is None else json.loads(row[0])
+
+    def put(self, key: str, result: Any) -> None:
+        if self.enabled:
+            self._db.execute(
+                "INSERT OR IGNORE INTO idempotency (idempotency_key, result_json) VALUES (?, ?)",
+                (key, json.dumps(result, sort_keys=True)),
+            )
+
+    def __contains__(self, key: str) -> bool:
+        return self.get(key) is not None
+
+    def __len__(self) -> int:
+        (n,) = self._db.execute("SELECT COUNT(*) FROM idempotency").fetchone()
+        return int(n)
+
+    def close(self) -> None:
+        self._db.close()
 
 
 @dataclass(frozen=True)

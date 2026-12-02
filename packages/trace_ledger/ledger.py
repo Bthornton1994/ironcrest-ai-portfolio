@@ -1,9 +1,11 @@
 """SQLite trace ledger: runs, spans and per-case outcomes.
 
-Spans carry timing, token, cache and cost telemetry only. Attributes whose keys look
-like hidden reasoning (chain-of-thought, thinking, scratchpad) are rejected, so model
-reasoning content can never be persisted here. The Postgres parity DDL lives in
-``infra/postgres/schema.sql``.
+Spans carry timing, token, cache and cost telemetry only. The ledger fails closed: span
+attributes and run metadata are checked against explicit allowlists of keys, scalar
+types and bounded string lengths, and anything else (unknown keys, nested blobs,
+oversized strings) raises ``ValueError`` before a row is written. Free text such as
+model reasoning, prompts or record bodies therefore has no column to land in. The
+Postgres parity DDL lives in ``infra/postgres/schema.sql``.
 """
 
 from __future__ import annotations
@@ -14,9 +16,37 @@ from pathlib import Path
 
 from contracts.models import TraceSpan
 
-FORBIDDEN_ATTRIBUTE_KEYS = frozenset(
-    {"chain_of_thought", "cot", "reasoning", "reasoning_text", "thinking", "scratchpad"}
-)
+# key -> (allowed scalar types, max string length). bool is checked before int because
+# bool is a subclass of int in Python.
+SPAN_ATTRIBUTE_ALLOWLIST: dict[str, tuple[tuple[type, ...], int]] = {
+    "ok": ((bool,), 0),
+    "dedup": ((bool,), 0),
+    "error_code": ((str,), 40),
+    "served_by": ((str,), 16),
+    "total_tokens": ((int,), 0),
+    "truncated": ((str,), 80),
+    "visible_output_tokens": ((int,), 0),
+}
+RUN_METADATA_ALLOWLIST: dict[str, tuple[tuple[type, ...], int]] = {
+    "git_dirty": ((bool,), 0),
+    "defects": ((str,), 120),
+    "world": ((str,), 64),
+}
+
+
+def _check_flat(kind: str, values: dict[str, object], allow: dict[str, tuple[tuple[type, ...], int]]) -> None:
+    if not isinstance(values, dict):
+        raise ValueError(f"{kind} must be a flat mapping")
+    for key, value in values.items():
+        if key not in allow:
+            raise ValueError(f"{kind} key not in allowlist: {key!r}")
+        types, max_len = allow[key]
+        if isinstance(value, bool) and bool not in types:
+            raise ValueError(f"{kind} {key!r} must be {[t.__name__ for t in types]}, got bool")
+        if not isinstance(value, types):
+            raise ValueError(f"{kind} {key!r} must be {[t.__name__ for t in types]}, got {type(value).__name__}")
+        if isinstance(value, str) and len(value) > max_len:
+            raise ValueError(f"{kind} {key!r} exceeds {max_len} characters")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -83,6 +113,7 @@ class TraceLedger:
         config_hash: str,
         metadata: dict[str, object] | None = None,
     ) -> None:
+        _check_flat("run metadata", metadata or {}, RUN_METADATA_ALLOWLIST)
         self._db.execute(
             "INSERT INTO runs (run_id, tier, git_sha, dataset_version, dataset_sha256, config_hash,"
             " metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -99,9 +130,7 @@ class TraceLedger:
         self._db.commit()
 
     def record_span(self, span: TraceSpan) -> None:
-        bad = FORBIDDEN_ATTRIBUTE_KEYS.intersection(k.lower() for k in span.attributes)
-        if bad:
-            raise ValueError(f"span attributes may not carry hidden reasoning: {sorted(bad)}")
+        _check_flat("span attribute", dict(span.attributes), SPAN_ATTRIBUTE_ALLOWLIST)
         self._db.execute(
             "INSERT INTO spans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (

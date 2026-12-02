@@ -28,6 +28,7 @@ class Provenance:
     git_dirty: bool
     dataset_version: str
     dataset_sha256: str
+    calibration_sha256: str
     config_hash: str
     world_fingerprint: str
 
@@ -80,7 +81,7 @@ def run_tier(
             dataset_version=prov.dataset_version,
             dataset_sha256=prov.dataset_sha256,
             config_hash=prov.config_hash,
-            metadata={"git_dirty": prov.git_dirty, "defects": list(defects), "world": prov.world_fingerprint},
+            metadata={"git_dirty": prov.git_dirty, "defects": ",".join(sorted(defects)), "world": prov.world_fingerprint},
         )
 
     results: list[EvalCaseResult] = []

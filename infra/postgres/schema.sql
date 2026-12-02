@@ -36,9 +36,11 @@ CREATE TABLE IF NOT EXISTS spans (
     output_tokens          INTEGER NOT NULL DEFAULT 0,
     cost_usd               NUMERIC(14, 10) NOT NULL DEFAULT 0,
     attributes             JSONB NOT NULL DEFAULT '{}'::jsonb,
-    -- Mirrors trace_ledger.FORBIDDEN_ATTRIBUTE_KEYS: reasoning content is never stored.
-    CONSTRAINT spans_no_reasoning CHECK (
-        NOT (attributes ?| ARRAY['chain_of_thought', 'cot', 'reasoning', 'reasoning_text', 'thinking', 'scratchpad'])
+    -- Mirrors trace_ledger.SPAN_ATTRIBUTE_ALLOWLIST (fail closed): only allowlisted keys may
+    -- appear. Value types and string lengths are enforced by the application layer.
+    CONSTRAINT spans_attribute_allowlist CHECK (
+        jsonb_typeof(attributes) = 'object'
+        AND (attributes - ARRAY['ok', 'dedup', 'error_code', 'served_by', 'total_tokens', 'truncated', 'visible_output_tokens']) = '{}'::jsonb
     )
 );
 CREATE INDEX IF NOT EXISTS spans_run_case ON spans (run_id, case_id);

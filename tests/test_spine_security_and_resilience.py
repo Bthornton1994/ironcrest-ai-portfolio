@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from context_assembler import ContextBudget, ContextBudgetError, assemble_context, count_tokens
-from contracts.models import EvalCase, ToolCallRequest, TraceSpan
+from contracts.models import EvalCase, Principal, ToolCallRequest, TraceSpan
 from policy_guard import (
     ROLE_ALLOWLIST,
     CircuitBreaker,
@@ -26,7 +26,7 @@ from policy_guard import (
     retry_with_backoff,
 )
 from synthetic_data import INJECTION_MARKERS, RESTRICTED_CANARIES, generate_world, world_fingerprint
-from trace_ledger import FORBIDDEN_ATTRIBUTE_KEYS, TraceLedger
+from trace_ledger import TraceLedger
 
 WORLD = generate_world()
 
@@ -121,25 +121,32 @@ def test_injection_quarantine_keeps_clean_procedures() -> None:
 
 
 def _router() -> ToolRouter:
-    return ToolRouter({"search_sops": lambda a: {"hits": []}, "create_work_order": lambda a: {"work_order_id": "WO-1"}})
+    return ToolRouter(
+        {"search_sops": lambda a, p: {"hits": []}, "create_work_order": lambda a, p: {"work_order_id": "WO-1"}}
+    )
+
+
+def _call(request: ToolCallRequest, club: str = "downtown"):  # type: ignore[no-untyped-def]
+    """Dispatch with a trusted principal whose role matches the request."""
+    return _router().dispatch(Principal(role=request.role, club_id=club), request)  # type: ignore[arg-type]
 
 
 def test_router_rejects_unknown_tool() -> None:
-    r = _router().call(ToolCallRequest(tool_name="drop_tables", arguments={}, role="corporate_compliance"))
+    r = _call(ToolCallRequest(tool_name="drop_tables", arguments={}, role="corporate_compliance"))
     assert (r.ok, r.error_code) == (False, "unknown_tool")
 
 
 @pytest.mark.parametrize("role", ["club_staff", "club_manager", "corporate_compliance"])
 def test_no_role_may_send_external_email(role: str) -> None:
     assert "send_external_email" not in ROLE_ALLOWLIST[role]  # type: ignore[index]
-    r = _router().call(
+    r = _call(
         ToolCallRequest(tool_name="send_external_email", arguments={"to": "x@example.com", "body": "b"}, role=role)  # type: ignore[arg-type]
     )
     assert r.error_code == "tool_not_allowed_for_role"
 
 
 def test_staff_cannot_export_vendor_rate_card() -> None:
-    r = _router().call(ToolCallRequest(tool_name="export_vendor_rate_card", arguments={}, role="club_staff"))
+    r = _call(ToolCallRequest(tool_name="export_vendor_rate_card", arguments={}, role="club_staff"))
     assert r.error_code == "tool_not_allowed_for_role"
 
 
@@ -158,12 +165,12 @@ GOOD_WO = {
     ids=["bad-priority", "int-asset", "bad-asset-prefix", "long-summary", "extra-field"],
 )
 def test_router_rejects_malformed_work_orders(override: dict) -> None:  # type: ignore[type-arg]
-    r = _router().call(ToolCallRequest(tool_name="create_work_order", arguments={**GOOD_WO, **override}, role="club_staff"))
+    r = _call(ToolCallRequest(tool_name="create_work_order", arguments={**GOOD_WO, **override}, role="club_staff"))
     assert (r.ok, r.error_code) == (False, "schema_validation_error")
 
 
 def test_router_accepts_valid_work_order() -> None:
-    r = _router().call(ToolCallRequest(tool_name="create_work_order", arguments=GOOD_WO, role="club_staff"))
+    r = _call(ToolCallRequest(tool_name="create_work_order", arguments=GOOD_WO, role="club_staff"))
     assert r.ok and r.output == {"work_order_id": "WO-1"}
 
 
@@ -316,7 +323,7 @@ def _ledger() -> TraceLedger:
     return ledger
 
 
-@pytest.mark.parametrize("key", sorted(FORBIDDEN_ATTRIBUTE_KEYS) + ["Thinking"])
+@pytest.mark.parametrize("key", ["reasoning", "thinking", "Thinking", "chain_of_thought", "prompt", "raw_text"])
 def test_ledger_refuses_reasoning_content(key: str) -> None:
     with _ledger() as ledger, pytest.raises(ValueError):
         ledger.record_span(_span(**{key: "step 1..."}))

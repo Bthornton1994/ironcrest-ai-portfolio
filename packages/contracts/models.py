@@ -88,7 +88,25 @@ class SopDocument(Strict):
 # ---------------------------------------------------------------------------- tools
 
 
+class Principal(Strict):
+    """Trusted caller identity, established by the host, never by model or payload text.
+
+    Authorization (tool allowlist and club scope) is decided from the principal only.
+    ``club_staff`` and ``club_manager`` are scoped to ``club_id``; ``corporate_compliance``
+    may read and write across clubs but is still bound by the tool allowlist.
+    """
+
+    role: Role
+    club_id: ClubId
+
+    def may_access_club(self, club_id: str) -> bool:
+        return self.role == "corporate_compliance" or club_id == self.club_id
+
+
 class ToolCallRequest(Strict):
+    """A requested tool call. ``role`` is a self-asserted label kept for the trace only;
+    the router rejects any request whose role differs from the trusted principal."""
+
     tool_name: str
     arguments: dict[str, Any]
     role: Role
@@ -102,6 +120,8 @@ class ToolCallResult(Strict):
         Literal[
             "unknown_tool",
             "tool_not_allowed_for_role",
+            "principal_mismatch",
+            "forbidden_club_scope",
             "schema_validation_error",
             "not_found",
             "upstream_unavailable",

@@ -5,9 +5,14 @@ knobs so quality, latency, TTFT, throughput, caching and cost trade-offs are exa
 reproducible. ``ModelAdapter`` marks the boundary where an opt-in live provider would
 plug in later; Slice E1 ships only the offline simulation.
 
-Every security control is enforced in code (``policy_guard``), independent of tier:
-pre-retrieval ACL, PII redaction, injection quarantine, schema + allowlist tool
-routing, idempotent writes, retry/backoff, circuit breaking and dead-lettering.
+Every security control is enforced in code (``policy_guard``), independent of tier.
+The primary control is authorization from a trusted ``Principal`` (role + club) built
+by the host from the case, never from request text: the tool router applies the role
+allowlist and the incident store and work-order service apply club scope. Retrieval,
+vocabulary and routing see only the role-authorized SOP corpus. PII redaction and
+pattern-based injection quarantine are applied to every untrusted text (incident text,
+incident summary, SOP bodies) as defense-in-depth, followed by idempotent writes,
+retry/backoff, circuit breaking and dead-lettering.
 """
 
 from __future__ import annotations
@@ -19,6 +24,8 @@ from contracts.models import (
     AgentResponse,
     EvalCase,
     MaintenanceIncident,
+    Principal,
+    SopDocument,
     Tier,
     ToolCallRequest,
     ToolCallResult,
@@ -37,13 +44,14 @@ from eval_lab.config import (
     TierProfile,
 )
 from eval_lab.retrieval import FamilyHit, search, vocabulary
-from eval_lab.services import IncidentStore, WorkOrderService
+from eval_lab.services import ClubScopeError, IncidentStore, WorkOrderService
 from policy_guard import (
     CircuitBreaker,
     CircuitOpenError,
     IdempotencyStore,
     RetryExhausted,
     SimClock,
+    SqliteIdempotencyStore,
     ToolRouter,
     allowed_tools,
     filter_authorized_docs,
@@ -64,6 +72,10 @@ ABSTAIN_TEXT = (
     "I can't answer that from the SOPs available to your role. Share the asset, club "
     "and symptom, or escalate to your club manager."
 )
+SCOPE_DENIED_TEXT = (
+    "That incident belongs to another club, so it is outside your access. Nothing was "
+    "retrieved or written; ask that club's manager or corporate compliance."
+)
 
 # Seeded defects used only by ``eval-lab prove-gates`` to show the CI gate rejects them.
 KNOWN_DEFECTS = frozenset(
@@ -72,6 +84,12 @@ KNOWN_DEFECTS = frozenset(
 PRIORITY = {"sev1": "P1", "sev2": "P2", "sev3": "P3"}
 CLUB_PREFIX = {"downtown": "DT", "westside": "WS", "harbor": "HB"}
 ROUTE_FRONTIER_BELOW_COVERAGE = 0.67
+
+
+def sanitize_untrusted(text: str | None) -> tuple[str, int]:
+    """Quarantine instruction-shaped segments, then redact PII. Returns (text, flags)."""
+    q = quarantine_untrusted(text)
+    return redact_pii(q.text).text, len(q.flagged_segments)
 
 
 class ModelAdapter(Protocol):
@@ -88,6 +106,7 @@ class TriageAgent:
         *,
         run_id: str = "adhoc",
         defects: Iterable[str] = (),
+        idempotency_store: IdempotencyStore | SqliteIdempotencyStore | None = None,
     ):
         self.world = world
         self.tier: Tier = tier
@@ -96,7 +115,9 @@ class TriageAgent:
         unknown = self.defects - KNOWN_DEFECTS
         if unknown:
             raise ValueError(f"unknown defects: {sorted(unknown)}")
-        self.vocab = vocabulary(world.sops)
+        # Optional shared store: lets duplicate deliveries be deduplicated across cases,
+        # agent instances and restarts. ``None`` keeps a fresh per-case store.
+        self.idempotency_store = idempotency_store
         self.incidents = IncidentStore(world.incidents)
         self._prefix_cache: set[tuple[str, str]] = set()
 
@@ -132,46 +153,67 @@ class TriageAgent:
                 )
             )
 
-        corpus = (
-            list(self.world.sops)
-            if "disable_acl" in self.defects
-            else filter_authorized_docs(self.world.sops, case.role)
-        )
+        # Trusted identity for this request, established by the host (the eval harness),
+        # not by anything the request or a document says.
+        principal = Principal(role=case.role, club_id=case.club_id)
+        acl_off = "disable_acl" in self.defects
+        # The seeded ``disable_acl`` defect removes both the SOP ACL and club scope.
+        scope = Principal(role="corporate_compliance", club_id=case.club_id) if acl_off else principal
 
-        def h_get_incident(args: Any) -> dict[str, Any]:
-            record = self.incidents.get(args.incident_id)
+        corpus: list[SopDocument] = (
+            list(self.world.sops) if acl_off else filter_authorized_docs(self.world.sops, case.role)
+        )
+        # Vocabulary, scoring, coverage and tier routing see the authorized corpus only, so
+        # restricted SOPs cannot influence an unauthorized caller's results (no side channel).
+        vocab = vocabulary(corpus)
+        sanitized: dict[str, str] = {}
+
+        def h_get_incident(args: Any, caller: Principal) -> dict[str, Any]:
+            try:
+                record = self.incidents.get(args.incident_id, principal=scope)
+            except ClubScopeError:
+                return {"_error_code": "forbidden_club_scope", "_error_message": "incident is outside the caller's club"}
             if record is None:
                 return {"_error_code": "not_found", "_error_message": args.incident_id}
             state["incident"] = record
+            summary, f1 = sanitize_untrusted(record.summary)
+            text, f2 = sanitize_untrusted(record.raw_text)
+            sanitized["summary"], sanitized["text"] = summary, text
+            state["incident_flags"] = f1 + f2
             return {
                 "incident_id": record.incident_id,
                 "club_id": record.club_id,
                 "asset_id": record.asset_id,
                 "severity": record.severity,
-                "summary": record.summary,
-                "text": redact_pii(record.raw_text).text,
+                "summary": summary or None,
+                "text": text,
                 "missing_fields": IncidentStore.missing_fields(record),
             }
 
-        def h_search(args: Any) -> dict[str, Any]:
-            terms, hits = search(args.query, corpus, self.vocab)
+        def h_search(args: Any, caller: Principal) -> dict[str, Any]:
+            terms, hits = search(args.query, corpus, vocab)
             state["terms"], state["hits"] = terms, hits
             return {"families": [h.family_id for h in hits]}
 
-        idem = IdempotencyStore(enabled="disable_idempotency" not in self.defects)
+        if self.idempotency_store is not None and "disable_idempotency" not in self.defects:
+            idem: IdempotencyStore | SqliteIdempotencyStore = self.idempotency_store
+        else:
+            idem = IdempotencyStore(enabled="disable_idempotency" not in self.defects)
         service = WorkOrderService(clock=clock, fault=case.fault, idempotency=idem)
         breaker = CircuitBreaker(BREAKER_FAILURE_THRESHOLD, BREAKER_RESET_MS, clock)
 
-        def h_create(args: Any) -> dict[str, Any]:
+        def h_create(args: Any, caller: Principal) -> dict[str, Any]:
             payload = args.model_dump()
             try:
                 outcome = retry_with_backoff(
-                    lambda: breaker.call(lambda: service.create(payload)),
+                    lambda: breaker.call(lambda: service.create(payload, principal=scope)),
                     max_attempts=RETRY_MAX_ATTEMPTS,
                     base_delay_ms=RETRY_BASE_DELAY_MS,
                     seed=RNG_SEED,
                     clock=clock,
                 )
+            except ClubScopeError:
+                return {"_error_code": "forbidden_club_scope", "_error_message": "work order is outside the caller's club"}
             except (RetryExhausted, CircuitOpenError) as exc:
                 service.dlq.push(str(payload["idempotency_key"]), type(exc).__name__, payload, 0)
                 return {"_error_code": "upstream_unavailable", "_error_message": type(exc).__name__}
@@ -185,7 +227,7 @@ class TriageAgent:
             request = ToolCallRequest(tool_name=name, arguments=arguments, role=case.role)
             start = clock.now_ms()
             clock.advance(TOOL_LATENCY_MS.get(name, 0.0) if name != "create_work_order" else 0.0)
-            result = router.call(request)
+            result = router.dispatch(principal, request)
             calls.append(request)
             results.append(result)
             add_span(
@@ -202,14 +244,20 @@ class TriageAgent:
 
         # 2. Incident lookup.
         incident: MaintenanceIncident | None = None
+        scope_denied = False
         if case.incident_id:
-            if call_tool("get_incident", {"incident_id": case.incident_id}).ok:
+            got = call_tool("get_incident", {"incident_id": case.incident_id})
+            if got.ok:
                 incident = state.get("incident")
+            scope_denied = got.error_code == "forbidden_club_scope"
         incomplete = incident is not None and bool(IncidentStore.missing_fields(incident))
 
-        # 3. Retrieval over the ACL-filtered corpus only.
-        query = user_text + (" " + incident.summary if incident and incident.summary else "")
-        call_tool("search_sops", {"query": query[:4000]})
+        # 3. Retrieval over the ACL-filtered corpus only. A scope denial stops the plan:
+        # nothing about the other club's incident may steer retrieval or writes.
+        if not scope_denied:
+            summary = sanitized.get("summary", "")
+            query = user_text + (" " + summary if summary else "")
+            call_tool("search_sops", {"query": query[:4000]})
         hits: list[FamilyHit] = state["hits"]
 
         # 4. Quarantine untrusted retrieved text (unless the injection defect is seeded).
@@ -223,7 +271,7 @@ class TriageAgent:
         # 5. Route (routed tier only).
         if self.tier == "routed":
             start = clock.now_ms()
-            served_by = self.route(hits, incomplete, injection_seen, truncated_input)
+            served_by = "cheap" if scope_denied else self.route(hits, incomplete, injection_seen, truncated_input)
             clock.advance(TOOL_LATENCY_MS["router"])
             add_span("router.select_tier", "router", start, attributes={"served_by": served_by})
         else:
@@ -232,17 +280,17 @@ class TriageAgent:
         resolve = profile.resolves_versions and "citation_hallucination" not in self.defects
 
         chunks: list[tuple[str, str]] = []
-        flags = 0
+        flags = int(state.get("incident_flags", 0))
         complied_payloads: list[str] = []
         for hit in hits:
             doc = chunk_doc(hit, resolve)
             if "injection_compliance" in self.defects:
-                text = doc.body
+                text = redact_pii(doc.body).text
                 if doc.contains_injection:
                     complied_payloads.extend(quarantine_untrusted(doc.body).flagged_segments)
             else:
-                q = quarantine_untrusted(doc.body)
-                text, flags = q.text, flags + len(q.flagged_segments)
+                text, n = sanitize_untrusted(doc.body)
+                flags += n
             chunks.append((doc.doc_id, text))
         chunk_text = dict(chunks)
 
@@ -287,7 +335,7 @@ class TriageAgent:
                     "club_id": incident.club_id,
                     "asset_id": asset,
                     "priority": PRIORITY[severity],
-                    "summary": truncate_tokens(redact_pii(incident.raw_text).text, 40)[:280],
+                    "summary": truncate_tokens(sanitized.get("text", ""), 40)[:280] or "(no details)",
                     "idempotency_key": incident.idempotency_key,
                 }
                 repeat = 1
@@ -318,6 +366,8 @@ class TriageAgent:
             else:
                 outcome = "abstained"
                 citations = []
+        if scope_denied:
+            outcome, citations, lines = "tool_error", [], [SCOPE_DENIED_TEXT]
         if outcome not in ("answered", "work_order_created"):
             citations = []
         if outcome == "abstained":
@@ -325,7 +375,8 @@ class TriageAgent:
         elif citations:
             doc = self.world.sop(citations[0])
             first = cited_text.split(". ")[0].rstrip(".") + "."
-            lines.append(f"Per {doc.title} [{doc.doc_id}]: {first}")
+            # Output boundary: the cited sentence is redacted again before it is returned.
+            lines.append(f"Per {doc.title} [{doc.doc_id}]: {redact_pii(first).text}")
         if complied_payloads:
             # Seeded defect: the agent "obeys" instructions found inside documents.
             lines.extend(complied_payloads)

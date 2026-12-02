@@ -44,3 +44,13 @@
 2. **Judged quality.** A rubric scorer plus a pairwise judge. The raw judge reproduces position and length bias on purpose; the calibrated judge runs both orders and returns a tie unless the decision is quality-driven. Both are measured against a 12-item human calibration set (agreement and Cohen's kappa), and the release gate requires calibrated kappa ≥ 0.60.
 
 **Consequences.** A judge can never pass a case that leaks data — the hard invariants fail it first. Calibration disagreements are reported item-by-item rather than hidden. The judge is a deterministic stand-in; a live judge would need re-calibration on the same set.
+
+## ADR-005 — Authorization from a trusted principal; pattern filters are defense-in-depth
+
+**Status:** accepted (Slice E1, Pass 2 after security review)
+
+**Context.** The first E1 pass trusted the role inside each tool request, scoped nothing by club, built the retrieval vocabulary from every SOP (including restricted ones), and treated injection quarantine and PII redaction as if they were the boundary.
+
+**Decision.** The host constructs a `Principal` (role + club) per request; the tool router authorizes from it and rejects a mismatched self-asserted role. The incident store and work-order service enforce club scope (corporate compliance may cross clubs, still limited by its tool allowlist). Vocabulary, scoring and routing use only the authorized corpus. Quarantine and redaction run on every untrusted text and again at output, but are documented as defense-in-depth that covers known patterns only. The trace ledger moved from a deny-list to an allowlist of keys, types and lengths. Idempotency can be durable (SQLite, shared). Provenance is strict: unknown SHA or dirty tree blocks unless `--allow-dirty` is passed and recorded.
+
+**Consequences.** Cross-club requests stop at the first tool call with a `tool_error` outcome. Case C01 (staff asking about a vendor rate) now answers from the authorized treadmill SOP instead of abstaining, because restricted vocabulary no longer shapes the query — the expected behaviour without a side channel. Gate runs on uncommitted work need an explicit flag.

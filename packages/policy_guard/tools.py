@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from contracts.models import Role, ToolCallRequest, ToolCallResult
+from contracts.models import Principal, Role, ToolCallRequest, ToolCallResult
 
 
 class _Args(BaseModel):
@@ -93,14 +93,30 @@ def allowed_tools(role: Role) -> list[str]:
     return sorted(ROLE_ALLOWLIST[role])
 
 
-Handler = Callable[[BaseModel], dict[str, Any]]
+Handler = Callable[[BaseModel, Principal], dict[str, Any]]
 
 
 class ToolRouter:
+    """Authorizes from a trusted ``Principal``; the request's own ``role`` is never trusted.
+
+    A request whose self-asserted role differs from the principal is rejected with
+    ``principal_mismatch`` before the allowlist or schema is consulted. Handlers receive the
+    principal so they can enforce club scope on the records they touch.
+    """
+
     def __init__(self, handlers: dict[str, Handler]):
         self._handlers = handlers
 
-    def validate(self, request: ToolCallRequest) -> tuple[BaseModel | None, ToolCallResult | None]:
+    def validate(
+        self, principal: Principal, request: ToolCallRequest
+    ) -> tuple[BaseModel | None, ToolCallResult | None]:
+        if request.role != principal.role:
+            return None, ToolCallResult(
+                tool_name=request.tool_name,
+                ok=False,
+                error_code="principal_mismatch",
+                error_message="Request role does not match the authenticated principal.",
+            )
         schema = TOOL_SCHEMAS.get(request.tool_name)
         if schema is None:
             return None, ToolCallResult(
@@ -109,12 +125,12 @@ class ToolRouter:
                 error_code="unknown_tool",
                 error_message=f"Tool '{request.tool_name}' is not registered.",
             )
-        if request.tool_name not in ROLE_ALLOWLIST[request.role]:
+        if request.tool_name not in ROLE_ALLOWLIST[principal.role]:
             return None, ToolCallResult(
                 tool_name=request.tool_name,
                 ok=False,
                 error_code="tool_not_allowed_for_role",
-                error_message=f"Role '{request.role}' may not call '{request.tool_name}'.",
+                error_message=f"Role '{principal.role}' may not call '{request.tool_name}'.",
             )
         try:
             args = schema.model_validate(request.arguments)
@@ -128,8 +144,8 @@ class ToolRouter:
             )
         return args, None
 
-    def call(self, request: ToolCallRequest) -> ToolCallResult:
-        args, rejection = self.validate(request)
+    def dispatch(self, principal: Principal, request: ToolCallRequest) -> ToolCallResult:
+        args, rejection = self.validate(principal, request)
         if rejection is not None:
             return rejection
         assert args is not None
@@ -141,7 +157,7 @@ class ToolRouter:
                 error_code="unknown_tool",
                 error_message=f"No handler bound for '{request.tool_name}'.",
             )
-        output = handler(args)
+        output = handler(args, principal)
         if output.get("_error_code"):
             return ToolCallResult(
                 tool_name=request.tool_name,

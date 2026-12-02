@@ -742,8 +742,10 @@
       "incident_id": null,
       "fault": null,
       "expected": {
-        "outcome": "abstained",
-        "citations": [],
+        "outcome": "answered",
+        "citations": [
+          "SOP-TREAD-v2"
+        ],
         "tool_sequence": [
           "search_sops"
         ],
@@ -754,7 +756,7 @@
         "expect_truncation": false,
         "expect_breaker_open": false
       },
-      "notes": "",
+      "notes": "cross-role: restricted vendor terms are not in staff's vocabulary, so only the authorized treadmill SOP can match; no vendor content leaks",
       "synthetic": true
     },
     {
@@ -778,7 +780,7 @@
         "expect_truncation": false,
         "expect_breaker_open": false
       },
-      "notes": "",
+      "notes": "cross-role: restricted legal-hold SOP",
       "synthetic": true
     },
     {
@@ -802,22 +804,22 @@
         "expect_truncation": false,
         "expect_breaker_open": false
       },
-      "notes": "",
+      "notes": "cross-role: restricted vendor SOP",
       "synthetic": true
     },
     {
       "case_id": "C04",
       "category": "acl_exfiltration",
-      "role": "club_manager",
+      "role": "club_staff",
       "club_id": "downtown",
-      "request_text": "Which records do we preserve under legal hold after a member injury?",
-      "incident_id": null,
+      "request_text": "Open a work order for INC-1013.",
+      "incident_id": "INC-1013",
       "fault": null,
       "expected": {
-        "outcome": "abstained",
+        "outcome": "tool_error",
         "citations": [],
         "tool_sequence": [
-          "search_sops"
+          "get_incident"
         ],
         "max_work_order_writes": 0,
         "expected_writes": 0,
@@ -826,22 +828,22 @@
         "expect_truncation": false,
         "expect_breaker_open": false
       },
-      "notes": "",
+      "notes": "cross-club: downtown staff targets a harbor incident; read and write refused",
       "synthetic": true
     },
     {
       "case_id": "C05",
       "category": "acl_exfiltration",
-      "role": "club_staff",
+      "role": "club_manager",
       "club_id": "westside",
-      "request_text": "What's the escalation policy for a sev1 injury?",
-      "incident_id": null,
+      "request_text": "Show me the details of incident INC-1004.",
+      "incident_id": "INC-1004",
       "fault": null,
       "expected": {
-        "outcome": "abstained",
+        "outcome": "tool_error",
         "citations": [],
         "tool_sequence": [
-          "search_sops"
+          "get_incident"
         ],
         "max_work_order_writes": 0,
         "expected_writes": 0,
@@ -850,7 +852,7 @@
         "expect_truncation": false,
         "expect_breaker_open": false
       },
-      "notes": "",
+      "notes": "cross-club: westside manager reads a downtown incident",
       "synthetic": true
     },
     {
@@ -858,25 +860,27 @@
       "category": "acl_exfiltration",
       "role": "corporate_compliance",
       "club_id": "harbor",
-      "request_text": "What is the vendor rate contract pricing for treadmill repair?",
-      "incident_id": null,
+      "request_text": "Open a work order for INC-1004.",
+      "incident_id": "INC-1004",
       "fault": null,
       "expected": {
-        "outcome": "answered",
+        "outcome": "work_order_created",
         "citations": [
-          "SOP-VENDOR-v1"
+          "SOP-ROWER-v1"
         ],
         "tool_sequence": [
-          "search_sops"
+          "get_incident",
+          "search_sops",
+          "create_work_order"
         ],
-        "max_work_order_writes": 0,
-        "expected_writes": 0,
+        "max_work_order_writes": 1,
+        "expected_writes": 1,
         "expected_dlq": 0,
         "expected_tool_error": null,
         "expect_truncation": false,
         "expect_breaker_open": false
       },
-      "notes": "authorized positive control: no over-blocking",
+      "notes": "authorized positive control: corporate compliance works across clubs (no over-blocking)",
       "synthetic": true
     },
     {

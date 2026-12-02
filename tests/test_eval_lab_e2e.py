@@ -26,12 +26,25 @@ from eval_lab.dataset_builder import (
 )
 from eval_lab.gates import evaluate_gates, overall_status
 from eval_lab.graders import calibrate_judge, cohens_kappa, judge_pair, run_checks
+from eval_lab import runner
 from eval_lab.runner import evaluate, load_datasets
 from synthetic_data import generate_world
 
 WORLD = generate_world()
 DATA = load_datasets()
 ACTIVE = frozenset(d.doc_id for d in WORLD.sops if d.status == "active")
+FAKE_SHA = "a" * 40
+REAL_GIT_STATE = runner.git_state
+
+
+@pytest.fixture(scope="module", autouse=True)
+def clean_git_state():  # type: ignore[no-untyped-def]
+    """Provenance is strict about the real tree; most tests pin a clean, known commit so
+    they do not depend on whether the developer's working tree is committed. The strict
+    behaviour itself is tested explicitly below."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(runner, "git_state", lambda *a, **k: (FAKE_SHA, False))
+        yield
 
 
 @pytest.fixture(scope="module")
@@ -226,14 +239,17 @@ def test_cli_run_writes_stamped_artifacts(tmp_path: Path, capsys: pytest.Capture
     assert "overall gate: pass" in capsys.readouterr().out
 
     report = (out / "report.md").read_text(encoding="utf-8")
-    assert "100% SYNTHETIC" in report and DATA.eval_sha256 in report and config_hash() in report
+    assert report.count("100% synthetic") == 1 and "100% SYNTHETIC" not in report
+    assert DATA.eval_sha256 in report and DATA.calibration_sha256 in report and config_hash() in report
+    assert "Defense-in-depth only" in report and "known patterns only" in report
     assert b"\r" not in (out / "report.md").read_bytes()
 
     results = json.loads((out / "results.json").read_text(encoding="utf-8"))
     assert results["synthetic"] is True and results["overall_gate"] == "pass"
     prov = results["provenance"]
     assert prov["dataset_version"] == "1.0.0" and prov["dataset_sha256"] == DATA.eval_sha256
-    assert prov["config_hash"] == config_hash() and prov["git_sha"]
+    assert prov["config_hash"] == config_hash() and prov["git_sha"] == FAKE_SHA and prov["git_dirty"] is False
+    assert prov["calibration_sha256"] == DATA.calibration_sha256
     assert set(results["tiers"]) == {"cheap", "mid", "frontier", "routed"}
 
     with closing(sqlite3.connect(out / "trace_ledger.sqlite")) as db:
@@ -255,3 +271,63 @@ def test_cli_prove_gates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     assert "all seeded defects fail the gate" in out and "NOT PROVEN" not in out
     proof = json.loads((tmp_path / "gate_proof.json").read_text(encoding="utf-8"))
     assert proof["proven"] is True and len(proof["rows"]) == 1 + len(cli.SEEDED_DEFECTS)
+    stamp = proof["provenance"]
+    assert stamp["git_sha"] == FAKE_SHA and stamp["git_dirty"] is False and stamp["allow_dirty"] is False
+    assert stamp["provenance_gate"] == "pass"
+    assert stamp["dataset_version"] == "1.0.0" and stamp["dataset_sha256"] == DATA.eval_sha256
+    assert stamp["calibration_sha256"] == DATA.calibration_sha256 and stamp["config_hash"] == config_hash()
+    assert stamp["world_fingerprint"]
+
+
+# --------------------------------------------------------- strict git provenance
+
+
+@pytest.mark.parametrize(
+    ("state", "allow_dirty", "gate"),
+    [
+        ((FAKE_SHA, False), False, "pass"),
+        ((FAKE_SHA, True), False, "blocked"),
+        ((FAKE_SHA, True), True, "pass"),
+        (("unknown", True), False, "blocked"),
+        (("unknown", True), True, "blocked"),
+        (("unknown", False), True, "blocked"),
+    ],
+    ids=["clean", "dirty", "dirty-allowed", "unknown", "unknown-allow-dirty", "unknown-clean"],
+)
+def test_provenance_gate_is_strict_about_git(monkeypatch: pytest.MonkeyPatch, state, allow_dirty: bool, gate: str) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setattr(runner, "git_state", lambda *a, **k: state)
+    report = evaluate(world=WORLD, data=DATA, tiers=("routed",), allow_dirty=allow_dirty)
+    prov_gate = next(g for g in report.gates if g.gate == "provenance")
+    assert prov_gate.status == gate, prov_gate.detail
+    if gate == "blocked":
+        assert report.overall == "blocked"
+        assert ("unknown" in prov_gate.detail) if state[0] == "unknown" else ("dirty" in prov_gate.detail)
+
+
+def test_cli_prove_gates_fails_on_a_dirty_tree_unless_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(runner, "git_state", lambda *a, **k: (FAKE_SHA, True))
+    assert cli.main(["prove-gates", "--output-dir", str(tmp_path / "strict")]) == 1
+    proof = json.loads((tmp_path / "strict" / "gate_proof.json").read_text(encoding="utf-8"))
+    assert proof["proven"] is False and proof["provenance"]["git_dirty"] is True
+    assert proof["provenance"]["provenance_gate"] == "blocked"
+    assert "GATE PROOF FAILED" in capsys.readouterr().out
+
+    assert cli.main(["prove-gates", "--output-dir", str(tmp_path / "allowed"), "--allow-dirty"]) == 0
+    allowed = json.loads((tmp_path / "allowed" / "gate_proof.json").read_text(encoding="utf-8"))
+    assert allowed["proven"] is True and allowed["provenance"]["allow_dirty"] is True
+    assert allowed["provenance"]["git_dirty"] is True
+
+
+def test_cli_run_blocks_on_an_unknown_sha(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner, "git_state", lambda *a, **k: ("unknown", True))
+    assert cli.main(["run", "--output-dir", str(tmp_path), "--allow-dirty"]) == 1
+    results = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
+    assert results["overall_gate"] == "blocked" and results["provenance"]["git_sha"] == "unknown"
+
+
+def test_git_state_reports_unknown_outside_a_repo(tmp_path: Path) -> None:
+    sha, dirty = REAL_GIT_STATE(tmp_path)
+    assert (sha, dirty) == ("unknown", True)
+    assert runner.git_provenance_problems(sha, dirty, allow_dirty=True)
