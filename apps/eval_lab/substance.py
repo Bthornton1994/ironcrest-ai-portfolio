@@ -294,10 +294,24 @@ _STATUS_CUE: dict[str, re.Pattern[str]] = {
         r"|\bwrite status\b.*\bunknown\b|\bmay or may not have been written\b|\breconcile\b"
     ),
     "work_order_deferred": re.compile(
-        r"\bunavailable\b|\bqueued\b|\bnothing was written\b"
-        r"|\bthis attempt wrote nothing\b|\bpreserve the original idempotency key\b"
+        r"\bthe work-order api is unavailable\b|\bthe request for\s+is queued for retry\b"
+        r"|\bnothing was written\b|\bthis attempt wrote nothing\b"
     ),
 }
+# A deferred answer tells the operator what to do next, so a cue excuses only its own words there.
+# These whole clauses may accompany one; whatever is left may only join them or be filler.
+_DEFERRED_ADVICE = re.compile(
+    r"\banother delivery with the same idempotency key may still be in progress or complete\b"
+    r"|\bpreserve the original idempotency key for replay\b"
+    r"|\bdo not submit a new key without first reconciling existing work orders\b"
+)
+_DEFERRED_JOINERS = frozenset({"and", "but"})
+
+
+def _beyond_deferred_clauses(sentence: str) -> bool:
+    """Whether a normalized sentence says more than the known clauses. Even stop words count: "but you may" does."""
+    rest = _DEFERRED_ADVICE.sub(" ", _STATUS_CUE["work_order_deferred"].sub(" ", sentence))
+    return any(t not in _DEFERRED_JOINERS and _stem(t) not in _FILLER for t in _TOKEN.findall(rest))
 
 
 def status_problems(text: str, outcome: Outcome) -> tuple[str, ...]:
@@ -314,7 +328,10 @@ def status_problems(text: str, outcome: Outcome) -> tuple[str, ...]:
         tokens = _TOKEN.findall(sentence)
         has_cue = cue.search(sentence) is not None
         stated = stated or has_cue
-        if _numbers(tokens) or _words(tokens) & _OPERATIONAL or (not has_cue and _words(tokens) - _FILLER):
+        if outcome == "work_order_deferred":
+            if _beyond_deferred_clauses(sentence):
+                problems.add("states_a_procedure")
+        elif _numbers(tokens) or _words(tokens) & _OPERATIONAL or (not has_cue and _words(tokens) - _FILLER):
             problems.add("states_a_procedure")
     if not stated:
         problems.add("outcome_not_stated")

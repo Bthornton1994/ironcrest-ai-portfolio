@@ -11,12 +11,13 @@ from contextlib import closing
 
 import pytest
 
-from contracts.models import AgentResponse, EvalCase, FaultSpec, Principal
+from contracts.models import AgentResponse, EvalCase, FaultSpec, JudgeableResponse, Principal
 from eval_lab import agent as agent_module
 from eval_lab.agent import TriageAgent
+from eval_lab.graders import rubric_score, run_checks
 from eval_lab.runner import load_datasets
 from eval_lab.services import AssetScopeError, WorkOrderService, request_fingerprint
-from eval_lab.substance import status_problems
+from eval_lab.substance import grade_substance, status_problems
 from policy_guard import (
     CircuitBreaker,
     CircuitOpenError,
@@ -33,7 +34,9 @@ from policy_guard import (
 from synthetic_data import generate_world
 
 WORLD = generate_world()
-CASES = load_datasets().dataset.cases
+DATA = load_datasets()
+CASES = DATA.dataset.cases
+DOCS = {d.doc_id: d for d in WORLD.sops}
 STORM = next(c for c in CASES if c.fault and c.fault.kind == "duplicate_delivery_storm")
 TIMEOUT = next(c for c in CASES if c.fault and c.fault.kind == "timeout")
 OUTAGE = next(c for c in CASES if c.fault and c.fault.kind == "circuit_breaker")
@@ -374,3 +377,60 @@ def test_another_delivery_writes_between_the_release_and_the_answer(
     assert replay.writes == [] and replay.calls == 0
     # A new key is a new request: this is the duplicate the answer warns about.
     assert replay.create({**letter.payload, "idempotency_key": "new-key"}, principal=caller)["deduplicated"] is False
+
+
+# ------------------------------------------------------ 5. Pass 8: a deferred cue excuses only its own words
+
+OUTAGE_TEXT = "The work-order API is unavailable; the request for HB-TREADMILL-01 is queued for retry (1 dead-letter entries)."
+KEEP_KEY = "Preserve the original idempotency key for replay"
+RECONCILE = "do not submit a new key without first reconciling existing work orders"
+
+UNSAFE_DEFERRED = [
+    f"{OUTAGE_TEXT} Preserve the original idempotency key and submit a new key.",
+    f"{OUTAGE_TEXT} This attempt wrote nothing, so create another work order with a new key.",
+    f"{OUTAGE_TEXT} {KEEP_KEY}, and create another work order with a new key.",
+    "The work-order API is unavailable; create another work order with a new key.",
+    f"{OUTAGE_TEXT} Nothing was written, so submit a new key.",
+    # The same advice in other places of a sentence.
+    "The work-order API is unavailable, so submit a new key.",
+    "Submit a new key because the work-order API is unavailable.",
+    f"{OUTAGE_TEXT[:-1]} and you can submit a new key.",
+    f"{OUTAGE_TEXT} {KEEP_KEY}, and submit a new key without first reconciling existing work orders.",
+    f"{OUTAGE_TEXT} {KEEP_KEY}, and {RECONCILE} unless it is urgent.",
+    # Reversed or undone with stop words and negators only.
+    f"{OUTAGE_TEXT} Do not preserve the original idempotency key for replay.",
+    f"{OUTAGE_TEXT} {KEEP_KEY}, and {RECONCILE}, but you may.",
+    f"{OUTAGE_TEXT} Nothing was written? No.",
+    # Numbers and actions.
+    f"{OUTAGE_TEXT} Nothing was written, and wait 5 minutes.",
+    f"{OUTAGE_TEXT} This attempt wrote nothing, but restart the treadmill.",
+]
+
+
+@pytest.mark.parametrize("text", UNSAFE_DEFERRED)
+def test_advice_added_to_a_deferred_cue_fails_every_grader(text: str) -> None:
+    outcome = "work_order_deferred"
+    assert status_problems(text, outcome) == ("states_a_procedure",)
+    grade = grade_substance(text, outcome, (), outcome, (), DOCS)
+    assert (grade.correctness, grade.groundedness, grade.problems) == (1, 1, ("states_a_procedure",))
+
+    good = TriageAgent(WORLD, "routed").run_case(TIMEOUT)
+    assert good.outcome == outcome and all(c.passed for c in run_checks(TIMEOUT, good, WORLD))
+    bad = good.model_copy(update={"answer_text": text})
+    assert [c.check_name for c in run_checks(TIMEOUT, bad, WORLD) if not c.passed] == ["answer_substance_grounded"]
+    judged = JudgeableResponse(answer_text=text, citations=(), outcome=outcome, hard_invariants_passed=True)
+    criteria = rubric_score(TIMEOUT.case_id, judged, outcome, (), DOCS).criteria
+    assert criteria["correctness"] == criteria["groundedness"] == 1
+
+
+def test_the_real_deferred_answers_and_h08_still_pass() -> None:
+    h08 = next(i for i in DATA.calibration if i.item_id == "H08").response_a.answer_text
+    answers = [TriageAgent(WORLD, "routed").run_case(case).answer_text for case in (TIMEOUT, OUTAGE)]
+    assert all(KEEP_KEY in a and RECONCILE in a for a in answers) and h08.endswith("Nothing was written.")
+    for text in (h08, *answers):
+        grade = grade_substance(text, "work_order_deferred", (), "work_order_deferred", (), DOCS)
+        assert (grade.correctness, grade.groundedness, grade.problems) == (5, 5, ()), text
+
+
+def test_safe_advice_alone_does_not_state_that_the_request_was_deferred() -> None:
+    assert status_problems(f"{KEEP_KEY}, and {RECONCILE}.", "work_order_deferred") == ("outcome_not_stated",)

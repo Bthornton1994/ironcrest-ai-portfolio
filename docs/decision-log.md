@@ -132,3 +132,13 @@
 - The grader recognizes the two new status sentences. The datasets are unchanged, so calibration item H08 keeps the old wording as a synthetic example.
 
 **Consequences.** The answer is longer and asks the operator to check even when no other delivery exists. The protection depends on the original key being replayed against the same store: a new key is a new request and is not deduplicated. The grader accepts both the old and the new wording, so tests, not the quality gate, keep the agent from returning to the old one.
+
+## ADR-011 — A deferred status cue excuses only its own words
+
+**Status:** accepted (Slice E1, Pass 8 after review)
+
+**Context.** An answer without citations must state its outcome and no procedure. The grader looked for a status cue anywhere in a sentence and, if it found one, skipped the unsupported-content check for the whole sentence. "Preserve the original idempotency key and submit a new key" therefore scored 5 for correctness and groundedness when added to a deferred answer, although it is the advice ADR-010 warns against.
+
+**Decision.** For `work_order_deferred`, the grader removes only the exact clauses it knows: the outage, the queued request, "nothing was written" (calibration item H08), and the attempt, other-delivery, replay and reconciliation clauses of ADR-010. Anything left in any sentence fails, including numbers, negators and stop words, unless it is "and", "but" or listed filler. The advice clauses alone do not state the outcome. The agent's answer and the datasets are unchanged.
+
+**Consequences.** A correct deferred answer in other words now fails, so a change to the agent's wording needs a matching change here. The other answers without citations, `abstained` and `tool_error`, still use the looser sentence-level cue: numbers and listed actions fail there, but other words beside a cue are not checked.
