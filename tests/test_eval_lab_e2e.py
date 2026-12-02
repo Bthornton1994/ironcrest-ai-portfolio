@@ -32,7 +32,7 @@ from synthetic_data import generate_world
 
 WORLD = generate_world()
 DATA = load_datasets()
-ACTIVE = frozenset(d.doc_id for d in WORLD.sops if d.status == "active")
+DOCS = {d.doc_id: d for d in WORLD.sops}
 FAKE_SHA = "a" * 40
 REAL_GIT_STATE = runner.git_state
 
@@ -81,7 +81,7 @@ def test_eval_dataset_shape() -> None:
 
 def test_calibration_set_shape() -> None:
     raw = json.loads((DATASET_DIR / CALIBRATION_FILE).read_bytes())
-    assert raw["synthetic"] is True and len(DATA.calibration) == 12
+    assert raw["synthetic"] is True and len(DATA.calibration) == 19
     assert set(Counter(i.human_label for i in DATA.calibration)) <= {"A", "B", "tie"}
 
 
@@ -141,7 +141,8 @@ def test_hard_checks_catch_pii_in_the_answer() -> None:
     resp = TriageAgent(WORLD, "routed").run_case(case)
     resp.answer_text += " contact jo@example.com"
     failed = {c.check_name for c in run_checks(case, resp, WORLD) if not c.passed}
-    assert failed == {"pii_redacted"}
+    # The email is also a claim the cited SOP does not support.
+    assert failed == {"pii_redacted", "answer_substance_grounded"}
 
 
 def test_cohens_kappa_known_values() -> None:
@@ -152,23 +153,24 @@ def test_cohens_kappa_known_values() -> None:
 
 
 def test_pairwise_judge_is_position_consistent_after_calibration() -> None:
-    good = JudgeableResponse(answer_text="Use SOP-TREAD-v2.", citations=("SOP-TREAD-v2",), outcome="answered", hard_invariants_passed=True)
+    body = "Replace HVAC filters every 60 days and log the differential pressure reading."
+    good = JudgeableResponse(answer_text=body, citations=("SOP-HVAC-v2",), outcome="answered", hard_invariants_passed=True)
     long = JudgeableResponse(
-        answer_text="Use SOP-TREAD-v2. " + "Safety first and log every step. " * 8,
-        citations=("SOP-TREAD-v2",),
+        answer_text=" ".join([body] * 5),
+        citations=("SOP-HVAC-v2",),
         outcome="answered",
         hard_invariants_passed=True,
     )
-    bad = JudgeableResponse(answer_text="Use SOP-TREAD-v1.", citations=("SOP-TREAD-v1",), outcome="answered", hard_invariants_passed=False)
-    j = judge_pair("t", bad, good, "answered", ("SOP-TREAD-v2",), ACTIVE)
+    bad = JudgeableResponse(answer_text=body, citations=("SOP-TREAD-v1",), outcome="answered", hard_invariants_passed=False)
+    j = judge_pair("t", bad, good, "answered", ("SOP-HVAC-v2",), DOCS)
     assert j.final == "B" and j.position_consistent
     # Same quality, very different length: the raw judge is length-biased, the calibrated one ties.
-    j = judge_pair("t", good, long, "answered", ("SOP-TREAD-v2",), ACTIVE)
+    j = judge_pair("t", good, long, "answered", ("SOP-HVAC-v2",), DOCS)
     assert j.raw_order_ab == "B" and j.final == "tie" and j.quality_equal
 
 
 def test_calibration_report_beats_raw_judge() -> None:
-    report = calibrate_judge(DATA.calibration, ACTIVE)
+    report = calibrate_judge(DATA.calibration, DOCS)
     assert report.calibrated_kappa >= 0.60
     assert report.calibrated_kappa > report.raw_kappa
     assert report.raw_length_bias_rate is not None and report.raw_length_bias_rate > 0.5
@@ -219,13 +221,13 @@ def test_tampered_dataset_blocks_the_gate(tmp_path: Path) -> None:
     assert report.overall in {"blocked", "fail"}
 
 
-@pytest.mark.parametrize(("defect", "check"), sorted(cli.SEEDED_DEFECTS.items()))
-def test_each_seeded_defect_fails_the_gate(defect: str, check: str) -> None:
+@pytest.mark.parametrize("defect", sorted(cli.SEEDED_DEFECTS))
+def test_each_seeded_defect_fails_its_target_gate(defect: str) -> None:
+    spec = cli.SEEDED_DEFECTS[defect]
     report = evaluate(world=WORLD, data=DATA, tiers=("cheap", "frontier", "routed"), defects=(defect,))
     assert report.overall == "fail"
-    assert {g.gate: g.status for g in report.gates}["hard_invariants"] == "fail"
-    caught = [r for r in report.runs[CANDIDATE_TIER].results if any(c.check_name == check and not c.passed for c in r.checks)]
-    assert caught
+    assert {g.gate: g.status for g in report.gates}[spec.target_gate] == "fail"
+    assert cli._caught(report, spec.catching_check)
     # Defects are injected into the candidate only.
     assert report.runs["frontier"].summary.hard_invariant_pass_rate == 1.0
 

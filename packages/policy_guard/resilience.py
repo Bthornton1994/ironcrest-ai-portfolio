@@ -169,10 +169,16 @@ class SqliteIdempotencyStore:
     A claim is an ``INSERT OR IGNORE`` of a ``pending`` row inside ``BEGIN IMMEDIATE``, so
     one caller wins a key across the threads, service instances, processes and restarts
     that share the database file. Results must be JSON-serialisable.
+
+    A new file is stamped with ``SCHEMA_VERSION``. Opening a file whose version or columns
+    differ raises ``ValueError``: an older store scoped its keys differently, so reading it as
+    the current one could miss a duplicate and write twice.
     """
 
+    SCHEMA_VERSION = 2
+    _COLUMNS = ("idempotency_key", "request_fingerprint", "status", "claim_token", "result_json")
     _SCHEMA = (
-        "CREATE TABLE IF NOT EXISTS idempotency ("
+        "CREATE TABLE idempotency ("
         " idempotency_key TEXT PRIMARY KEY,"
         " request_fingerprint TEXT NOT NULL,"
         " status TEXT NOT NULL CHECK (status IN ('pending', 'done')),"
@@ -186,7 +192,33 @@ class SqliteIdempotencyStore:
         self.path = str(path)
         self._lock = threading.Lock()  # one connection, shared by threads
         self._db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=10.0)
-        self._db.execute(self._SCHEMA)
+        try:
+            self._open_schema()
+        except BaseException:
+            self._db.close()
+            raise
+
+    def _open_schema(self) -> None:
+        """Create and stamp a new store, or verify an existing one. Atomic across openers."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            (version,) = self._db.execute("PRAGMA user_version").fetchone()
+            columns = tuple(row[1] for row in self._db.execute("PRAGMA table_info(idempotency)"))
+            if version == 0 and not columns:
+                self._db.execute(self._SCHEMA)
+                self._db.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
+            elif version != self.SCHEMA_VERSION or columns != self._COLUMNS:
+                raise ValueError(
+                    f"incompatible idempotency store {self.path!r}: found schema version {version} with columns"
+                    f" {list(columns)}, need version {self.SCHEMA_VERSION} with columns {list(self._COLUMNS)}."
+                    " There is no automatic upgrade: resolve its pending claims, archive the file and"
+                    " open a new path."
+                )
+            self._db.execute("COMMIT")
+        except BaseException:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+            raise
 
     def claim(self, key: str, fingerprint: str) -> IdempotencyClaim:
         token = uuid.uuid4().hex
@@ -325,37 +357,78 @@ def retry_with_backoff(
     raise AssertionError("unreachable")
 
 
+BreakerState = Literal["closed", "open", "half_open"]
+
+
 class CircuitBreaker:
+    """Thread-safe breaker. The lock guards state only and is never held while ``fn`` runs.
+
+    Once the reset timeout passes, one caller is admitted as the probe; every other caller gets
+    ``CircuitOpenError`` until it finishes. A non-transient error says nothing about upstream
+    health, so it changes no counter and leaves the next caller free to probe.
+    """
+
     def __init__(self, failure_threshold: int = 3, reset_timeout_ms: float = 30_000, clock: Clock | None = None):
         self.failure_threshold = failure_threshold
         self.reset_timeout_ms = reset_timeout_ms
         self.clock = clock or Clock()
         self.failures = 0
         self._opened_at: float | None = None
-        self._state: Literal["closed", "open", "half_open"] = "closed"
+        self._state: BreakerState = "closed"
+        self._probe_in_flight = False
+        # Bumped whenever the breaker opens or a probe closes it. A call that was admitted
+        # before that is stale: its late result must not close or re-open the breaker.
+        self._generation = 0
+        self._lock = threading.Lock()
 
     @property
-    def state(self) -> Literal["closed", "open", "half_open"]:
+    def state(self) -> BreakerState:
+        with self._lock:
+            return self._current_state()
+
+    def call(self, fn: Callable[[], T]) -> T:
+        with self._lock:
+            state = self._current_state()
+            if state == "open":
+                raise CircuitOpenError("circuit open; upstream not called")
+            if state == "half_open":
+                if self._probe_in_flight:
+                    raise CircuitOpenError("circuit half-open with a probe in flight; upstream not called")
+                self._probe_in_flight = True
+            generation = self._generation
+        try:
+            result = fn()
+        except BaseException as exc:
+            with self._lock:
+                if generation == self._generation:
+                    self._probe_in_flight = False
+                    if isinstance(exc, TransientError):
+                        self._record_failure()
+            raise
+        with self._lock:
+            if generation == self._generation:
+                self._record_success()
+        return result
+
+    # The helpers below require ``_lock`` to be held.
+
+    def _current_state(self) -> BreakerState:
         if self._state == "open" and self._opened_at is not None:
             if self.clock.now_ms() - self._opened_at >= self.reset_timeout_ms:
                 self._state = "half_open"
         return self._state
 
-    def call(self, fn: Callable[[], T]) -> T:
-        if self.state == "open":
-            raise CircuitOpenError("circuit open; upstream not called")
-        try:
-            result = fn()
-        except TransientError:
-            self._record_failure()
-            raise
+    def _record_success(self) -> None:
         self.failures = 0
-        self._state = "closed"
-        self._opened_at = None
-        return result
+        if self._state == "half_open":
+            self._state = "closed"
+            self._opened_at = None
+            self._probe_in_flight = False
+            self._generation += 1
 
     def _record_failure(self) -> None:
         self.failures += 1
         if self._state == "half_open" or self.failures >= self.failure_threshold:
             self._state = "open"
             self._opened_at = self.clock.now_ms()
+            self._generation += 1

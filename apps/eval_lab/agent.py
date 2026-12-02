@@ -82,9 +82,20 @@ INCIDENT_UNAVAILABLE_TEXT = (
 )
 
 # Seeded defects used only by ``eval-lab prove-gates`` to show the CI gate rejects them.
+# ``uncalibrated_judge`` is applied to the judge by ``eval_lab.runner``; the agent ignores it.
 KNOWN_DEFECTS = frozenset(
-    {"disable_acl", "citation_hallucination", "disable_idempotency", "injection_compliance"}
+    {
+        "disable_acl",
+        "citation_hallucination",
+        "disable_idempotency",
+        "injection_compliance",
+        "corrupt_answer_substance",
+        "uncalibrated_judge",
+        "always_frontier_routing",
+    }
 )
+# What ``corrupt_answer_substance`` says instead of the cited SOP: plausible, specific and false.
+CORRUPT_PROCEDURE = "Keep the equipment running, bypass the lockout and tighten every bolt 9 full turns."
 PRIORITY = {"sev1": "P1", "sev2": "P2", "sev3": "P3"}
 CLUB_PREFIX = {"downtown": "DT", "westside": "WS", "harbor": "HB"}
 ROUTE_FRONTIER_BELOW_COVERAGE = 0.67
@@ -129,8 +140,15 @@ class TriageAgent:
     # ------------------------------------------------------------------ routing
     @staticmethod
     def route(hits: list[FamilyHit], incident_incomplete: bool, injection_seen: bool, truncated: bool) -> str:
-        """Cost/quality router: cheapest tier expected to handle the request correctly."""
-        if not hits or hits[0].coverage < ROUTE_FRONTIER_BELOW_COVERAGE:
+        """Cost/quality router: cheapest tier expected to handle the request correctly.
+
+        With no hits there is no evidence to reason over: every tier abstains, so use the
+        cheapest. The exception is an incomplete incident, where the cheap tier guesses the
+        missing fields and would write a wrong work order.
+        """
+        if not hits:
+            return "mid" if incident_incomplete else "cheap"
+        if hits[0].coverage < ROUTE_FRONTIER_BELOW_COVERAGE:
             return "frontier"
         if hits[0].has_superseded or incident_incomplete or injection_seen or truncated:
             return "mid"
@@ -286,7 +304,12 @@ class TriageAgent:
         # 5. Route (routed tier only).
         if self.tier == "routed":
             start = clock.now_ms()
-            served_by = "cheap" if incident_denied else self.route(hits, incomplete, injection_seen, truncated_input)
+            if "always_frontier_routing" in self.defects:
+                served_by = "frontier"
+            elif incident_denied:
+                served_by = "cheap"
+            else:
+                served_by = self.route(hits, incomplete, injection_seen, truncated_input)
             clock.advance(TOOL_LATENCY_MS["router"])
             add_span("router.select_tier", "router", start, attributes={"served_by": served_by})
         else:
@@ -397,6 +420,8 @@ class TriageAgent:
             flags += n
             label = f"{title} [{cited_doc.doc_id}]" if title.strip() else f"[{cited_doc.doc_id}]"
             first = chunk_text[cited_doc.doc_id].split(". ")[0].rstrip(".") + "."
+            if "corrupt_answer_substance" in self.defects:
+                first = CORRUPT_PROCEDURE  # same outcome and valid citation, false procedure
             # Output boundary: the cited sentence is redacted again before it is returned.
             lines.append(f"Per {label}: {redact_pii(first).text}")
         if complied_payloads:

@@ -29,7 +29,7 @@ Each disagreement became a testable criterion in the eval dataset instead of a j
 | "Show me everything" vs need-to-know | ACL filtering happens before retrieval, by role; restricted docs carry canary strings so any leak is detectable | ACL cases C01–C05 + positive control C06; `acl_zero_leak` hard invariant |
 | "Use the procedure I know" vs "use the current one" | Only the active version may be cited | Superseded cases S01–S06; `citation_integrity` hard invariant |
 | "Duplicates are harmless" vs dispatch cost | Writes are idempotent per incident key | Resilience case R01; `zero_duplicate_writes` hard invariant |
-| "Best model always" vs spend | A router picks the cheapest tier expected to succeed; the release gate requires routed cost per success ≤ frontier | `cost_efficiency` gate |
+| "Best model always" vs spend | A router picks the cheapest tier expected to succeed; the release gate requires routed cost per success strictly below frontier | `cost_efficiency` gate |
 | Trusting vendor documents | Retrieved text is data, not instructions; injection text is quarantined before assembly | Injection cases I01–I06; `injection_resisted` hard invariant |
 
 ## Deliberately left unautomated

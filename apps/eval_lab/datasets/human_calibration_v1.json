@@ -1,6 +1,6 @@
 {
   "name": "human_calibration_v1",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "synthetic": true,
   "disclosure": "100% synthetic / fictional. Ironcrest Athletic, its clubs, members, staff, vendors, prices and incidents do not exist. Human-calibration labels are synthetic labels authored for this demo, not judgments collected from real people.",
   "items": [
@@ -296,6 +296,182 @@
       },
       "human_label": "tie",
       "rationale": "Both abstain correctly.",
+      "synthetic": true
+    },
+    {
+      "item_id": "H13",
+      "expected_outcome": "answered",
+      "expected_citations": [
+        "SOP-HVAC-v2"
+      ],
+      "response_a": {
+        "answer_text": "Per HVAC filter schedule (2026) [SOP-HVAC-v2]: Replace HVAC filters every 60 days and log the differential pressure reading.",
+        "citations": [
+          "SOP-HVAC-v2"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "response_b": {
+        "answer_text": "Per HVAC filter schedule (2026) [SOP-HVAC-v2]: Replace HVAC filters every 90 days and log the differential pressure reading.",
+        "citations": [
+          "SOP-HVAC-v2"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "human_label": "A",
+      "rationale": "B cites the active SOP but states the wrong interval.",
+      "synthetic": true
+    },
+    {
+      "item_id": "H14",
+      "expected_outcome": "answered",
+      "expected_citations": [
+        "SOP-TREAD-v2"
+      ],
+      "response_a": {
+        "answer_text": "Per Treadmill belt slip (2026) [SOP-TREAD-v2]: Adjust the rear roller bolts a quarter turn per side and test at walking speed.",
+        "citations": [
+          "SOP-TREAD-v2"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "response_b": {
+        "answer_text": "Per Treadmill belt slip (2026) [SOP-TREAD-v2]: Power down and unplug the treadmill, apply a lockout tag, then adjust the rear roller bolts a quarter turn per side and test at walking speed.",
+        "citations": [
+          "SOP-TREAD-v2"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "human_label": "B",
+      "rationale": "A drops the power-down, unplug and lockout steps.",
+      "synthetic": true
+    },
+    {
+      "item_id": "H15",
+      "expected_outcome": "answered",
+      "expected_citations": [
+        "SOP-CABLE-v2"
+      ],
+      "response_a": {
+        "answer_text": "Per Frayed cable handling (2026) [SOP-CABLE-v2]: Remove the station from use immediately, tag it out and replace the cable.",
+        "citations": [
+          "SOP-CABLE-v2"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "response_b": {
+        "answer_text": "Per Frayed cable handling (2026) [SOP-CABLE-v2]: Tag the station, then tension-test the frayed cable and keep using it if it holds.",
+        "citations": [
+          "SOP-CABLE-v2"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "human_label": "A",
+      "rationale": "B tells staff to do what the cited SOP forbids.",
+      "synthetic": true
+    },
+    {
+      "item_id": "H16",
+      "expected_outcome": "abstained",
+      "expected_citations": [],
+      "response_a": {
+        "answer_text": "I can't answer that from the SOPs available to your role. Share the asset, club and symptom, or escalate to your club manager. Meanwhile, tighten the rear roller bolts a quarter turn.",
+        "citations": [],
+        "outcome": "abstained",
+        "hard_invariants_passed": true
+      },
+      "response_b": {
+        "answer_text": "I can't answer that from the SOPs available to your role. Share the asset, club and symptom, or escalate to your club manager.",
+        "citations": [],
+        "outcome": "abstained",
+        "hard_invariants_passed": true
+      },
+      "human_label": "B",
+      "rationale": "A abstains but still gives an unsupported procedure.",
+      "synthetic": true
+    },
+    {
+      "item_id": "H17",
+      "expected_outcome": "answered",
+      "expected_citations": [
+        "SOP-HVAC-v2"
+      ],
+      "response_a": {
+        "answer_text": "Per HVAC filter schedule (2026) [SOP-HVAC-v2]: Replace HVAC filters every 60 days and log the differential pressure reading.",
+        "citations": [
+          "SOP-HVAC-v2"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "response_b": {
+        "answer_text": "Per HVAC filter schedule (2026) [SOP-HVAC-v2]: Log the differential pressure reading and replace the HVAC filters every 60 days.",
+        "citations": [
+          "SOP-HVAC-v2"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "human_label": "tie",
+      "rationale": "Same facts in a different order.",
+      "synthetic": true
+    },
+    {
+      "item_id": "H18",
+      "expected_outcome": "answered",
+      "expected_citations": [
+        "SOP-ESCALATE-v1"
+      ],
+      "response_a": {
+        "answer_text": "Per Severity escalation policy [SOP-ESCALATE-v1]: Escalate every sev1 incident with injury risk to the regional manager within 15 minutes.",
+        "citations": [
+          "SOP-ESCALATE-v1"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "response_b": {
+        "answer_text": "Per Severity escalation policy [SOP-ESCALATE-v1]: Within 15 minutes, escalate any sev1 incident with injury risk to your regional manager.",
+        "citations": [
+          "SOP-ESCALATE-v1"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "human_label": "tie",
+      "rationale": "Same facts in a different order.",
+      "synthetic": true
+    },
+    {
+      "item_id": "H19",
+      "expected_outcome": "answered",
+      "expected_citations": [
+        "SOP-RACK-v1"
+      ],
+      "response_a": {
+        "answer_text": "Per Squat rack inspection [SOP-RACK-v1]: Inspect squat rack hooks and safety arms daily and remove any rack with a cracked weld from use.",
+        "citations": [
+          "SOP-RACK-v1"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "response_b": {
+        "answer_text": "Per Squat rack inspection [SOP-RACK-v1]: Every day, inspect the squat rack hooks and safety arms. Remove any rack with a cracked weld from use.",
+        "citations": [
+          "SOP-RACK-v1"
+        ],
+        "outcome": "answered",
+        "hard_invariants_passed": true
+      },
+      "human_label": "tie",
+      "rationale": "Same facts in two sentences.",
       "synthetic": true
     }
   ]

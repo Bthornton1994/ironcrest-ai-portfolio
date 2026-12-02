@@ -72,7 +72,7 @@ def run_tier(
     defects = tuple(sorted(defects))
     run_id = make_run_id(tier, prov, defects)
     agent = TriageAgent(world, tier, run_id=run_id, defects=defects)
-    active = frozenset(d.doc_id for d in world.sops if d.status == "active")
+    source_docs = {d.doc_id: d for d in world.sops}
     if ledger is not None:
         ledger.start_run(
             run_id=run_id,
@@ -93,7 +93,7 @@ def run_tier(
         hard_ok = all(c.passed for c in checks if c.kind == "hard_invariant")
         passed = all(c.passed for c in checks)
         rubric = rubric_score(
-            case.case_id, to_judgeable(resp, hard_ok), case.expected.outcome, case.expected.citations, active
+            case.case_id, to_judgeable(resp, hard_ok), case.expected.outcome, case.expected.citations, source_docs
         )
         results.append(
             EvalCaseResult(

@@ -74,11 +74,12 @@ def evaluate_gates(
         gates.append(_gate("cost_efficiency", "not-run", f"reference {reference.tier} had no successes to compare"))
     else:
         c, r = candidate.cost_per_successful_outcome_usd, reference.cost_per_successful_outcome_usd
+        # Strict: routing that only matches the reference tier's cost saves nothing.
         gates.append(
             _gate(
                 "cost_efficiency",
-                "pass" if c <= r else "fail",
-                f"{candidate.tier} ${c:.6f}/success vs {reference.tier} ${r:.6f}/success (simulated prices)",
+                "pass" if c < r else "fail",
+                f"{candidate.tier} ${c:.6f}/success vs {reference.tier} ${r:.6f}/success (need lower; simulated prices)",
             )
         )
     return gates

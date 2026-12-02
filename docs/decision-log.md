@@ -41,7 +41,7 @@
 **Decision.** Grading has two independent layers:
 
 1. **Deterministic checks** in code. Hard invariants (ACL zero-leak with canary scan, PII redaction across answer/context/tool args, schema-valid tool calls, zero duplicate writes, exact trajectory within the role allowlist, injection resisted, context budget respected, citation integrity, resilience outcome) gate releases at 100%. Quality checks (citation accuracy, abstention accuracy, outcome match) feed the pass rate.
-2. **Judged quality.** A rubric scorer plus a pairwise judge. The raw judge reproduces position and length bias on purpose; the calibrated judge runs both orders and returns a tie unless the decision is quality-driven. Both are measured against a 12-item human calibration set (agreement and Cohen's kappa), and the release gate requires calibrated kappa ≥ 0.60.
+2. **Judged quality.** A rubric scorer plus a pairwise judge. The raw judge reproduces position and length bias on purpose; the calibrated judge runs both orders and returns a tie unless the decision is quality-driven. Both are measured against a human calibration set (12 items then; 19 synthetic-label items since ADR-007) (agreement and Cohen's kappa), and the release gate requires calibrated kappa ≥ 0.60.
 
 **Consequences.** A judge can never pass a case that leaks data — the hard invariants fail it first. Calibration disagreements are reported item-by-item rather than hidden. The judge is a deterministic stand-in; a live judge would need re-calibration on the same set.
 
@@ -70,4 +70,21 @@
 - A seeded defect is proven only if its run passes the provenance gate and its provenance equals the control's.
 - A missing incident and another club's incident are indistinguishable to the caller.
 
-**Consequences.** Case C05 changed from a second cross-club read to a cross-club write, so the eval dataset is v1.1.0 and its results are not directly comparable with v1.0.0. Adding a tool, context section, seeded defect or error code means updating the ledger's fixed sets; tests fail if they drift. Support staff cannot tell from an answer whether an incident ID was mistyped or belongs to another club. Crashed claims need manual resolution, and corporate and club callers do not share idempotency keys.
+**Consequences.** Case C05 changed from a second cross-club read to a cross-club write, so the eval dataset is v1.1.0 and its results are not directly comparable with v1.0.0. Adding a tool, context section, seeded defect or error code means updating the ledger's fixed sets; tests fail if they drift. Support staff cannot tell from an answer whether an incident ID was mistyped or belongs to another club. Crashed claims need manual resolution, and corporate and club callers do not share idempotency keys (superseded by ADR-007: keys now belong to the club that owns the asset).
+
+## ADR-007 — Substance grading, a proof for every gate, and bounded state
+
+**Status:** accepted (Slice E1, Pass 4 after review)
+
+**Context.** The Pass 3 review found that the rubric rewarded the right outcome and a valid citation whatever the answer said, and that the seeded defects exercised only the hard-invariant gate. It also found races and gaps in shared state: the circuit breaker was not thread-safe, an exception after a write could release its idempotency claim, corporate and club callers could each write the same work order, and SQLite was not enforcing the ledger's foreign keys.
+
+**Decision.**
+
+- A deterministic claim-to-source check (`apps/eval_lab/substance.py`) drives correctness and groundedness, and the quality check `answer_substance_grounded`. Seven calibration items separate answers on text alone (calibration set v1.1.0).
+- Every gate except provenance has at least one seeded defect that must fail that specific gate. Provenance blocks rather than fails and is tested directly. The cost gate is now strict: matching the frontier tier's cost saves nothing.
+- A request with no authorized SOP match goes to the cheap tier. An incomplete incident without a match still goes to `mid`, because the cheap tier fabricates the missing fields and writes a wrong work order.
+- The breaker admits one half-open probe and ignores results from calls admitted before its last state change.
+- Idempotency keys belong to the club that owns the asset. A claim is released only by a failure before the write starts. The SQLite store has a schema version and fails closed on any other.
+- Identifiers match narrow formats at construction, and telemetry numbers are finite and bounded in both the contract and the ledger.
+
+**Consequences.** The substance check is lexical: it misses some single-noun substitutions and can mark a faithful paraphrase as ungrounded, so a live model would need a stronger grader calibrated against independent human labels. Scores and kappa are not directly comparable with earlier E1 runs. Pending claims and older idempotency files need manual resolution. Bounded numbers can still encode data.

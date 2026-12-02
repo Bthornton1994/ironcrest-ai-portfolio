@@ -6,7 +6,7 @@ import hashlib
 import json
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 from contracts.models import ClubId, FaultSpec, MaintenanceIncident, Principal
@@ -107,8 +107,12 @@ class WorkOrderService:
 
     ``asset_clubs`` is the authoritative asset -> owning club registry (from
     ``world.assets``); the club a payload names is only a claim checked against it. Keys are
-    scoped to the calling principal's club. Pass a shared ``SqliteIdempotencyStore`` to
-    deduplicate across service instances and restarts.
+    scoped to that validated owning club, so corporate compliance and the club's own staff
+    deduplicate against each other and no other club can collide with them. Pass a shared
+    ``SqliteIdempotencyStore`` to deduplicate across service instances and restarts.
+
+    A claim is released only by a failure before the write starts. Once it starts, any failure
+    leaves the claim pending, because a retry could write twice.
     """
 
     clock: SimClock
@@ -119,6 +123,8 @@ class WorkOrderService:
     dlq: DeadLetterQueue = field(default_factory=DeadLetterQueue)
     calls: int = 0
     pending_wait_s: float = 1.0  # real time to wait for a concurrent caller's claim
+    # Runs after the record is written and before the claim completes (fault injection).
+    on_after_write: Callable[[dict[str, object]], None] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def create(self, payload: dict[str, object], *, principal: Principal) -> dict[str, object]:
@@ -129,16 +135,18 @@ class WorkOrderService:
             raise AssetScopeError(principal, club_id)
 
         self.clock.advance(60.0)
-        key = f"{principal.club_id}:{payload['idempotency_key']}"
+        key = f"{club_id}:{payload['idempotency_key']}"
         claim = self._claim(key, request_fingerprint(payload))
         if claim.status == "done":
             return {**claim.result, "deduplicated": True}
         try:
-            result = self._write(payload)
+            self._reach_upstream()
         except BaseException:
             self.idempotency.release(key, claim.token)
             raise
-        # Outside the try: once the write happened, the claim must never be released.
+        # Outside the try: from here the write may have happened, whatever the exception type,
+        # so the claim must never be released.
+        result = self._write(payload)
         self.idempotency.complete(key, claim.token, result)
         return result
 
@@ -150,7 +158,8 @@ class WorkOrderService:
             time.sleep(0.005)
         return claim
 
-    def _write(self, payload: dict[str, object]) -> dict[str, object]:
+    def _reach_upstream(self) -> None:
+        """Simulated request phase: the 429s and timeouts raised here never write anything."""
         with self._lock:
             self.calls += 1
             attempt = self.calls
@@ -160,7 +169,11 @@ class WorkOrderService:
             if self.fault.kind in ("timeout", "circuit_breaker"):
                 self.clock.advance(2_000.0)
                 raise UpstreamTimeout("work-order API timed out after 2000 ms")
+
+    def _write(self, payload: dict[str, object]) -> dict[str, object]:
         with self._lock:
             record = {"work_order_id": f"WO-{len(self.writes) + 1:04d}", **payload}
             self.writes.append(record)
+        if self.on_after_write is not None:
+            self.on_after_write(record)
         return {"work_order_id": record["work_order_id"], "deduplicated": False}

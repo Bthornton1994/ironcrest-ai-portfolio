@@ -3,12 +3,15 @@
 Spans carry timing, token, cache and cost telemetry only. The ledger fails closed on keys
 and on values: every string it stores must be a member of a fixed set (tiers, span names,
 error codes, section names, defect names) or fully match an id, version or hash format,
-and every other value is type-checked. Anything else raises ``ValueError`` before a row is
-written, without repeating the rejected value.
+and every number must be finite and inside the bounds in ``contracts.models``. Anything else
+raises ``ValueError`` before a row is written, without repeating the rejected value. SQLite
+enforces foreign keys, so a span or outcome cannot name a run that was never started.
 
-Limits: this checks format, not meaning, so it cannot tell a real hash from 64 other hex
-characters. It runs in this module, so code that writes to the database file directly
-bypasses it. The Postgres parity DDL lives in ``infra/postgres/schema.sql``.
+Limits: this constrains telemetry to bounded structured metrics. It checks format and range,
+not meaning, so it cannot tell a real hash from 64 other hex characters, or a real latency
+from digits that encode something else. It runs in this module, so code that writes to the
+database file directly bypasses it. The Postgres parity DDL lives in
+``infra/postgres/schema.sql``.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from typing import get_args
 
 from pydantic import ValidationError
 
-from contracts.models import Tier, ToolErrorCode, TraceSpan
+from contracts.models import SPAN_ATTRIBUTE_MAX, Tier, ToolErrorCode, TraceSpan
 
 Check = Callable[[str], bool]
 
@@ -30,7 +33,17 @@ TIERS = frozenset(get_args(Tier))
 ERROR_CODES = frozenset(get_args(ToolErrorCode))
 # The next three mirror names owned by other modules; tests fail if they drift apart.
 CONTEXT_SECTIONS = frozenset({"system", "tool_schemas", "user_input", "retrieved_chunks"})
-SEEDED_DEFECTS = frozenset({"disable_acl", "citation_hallucination", "disable_idempotency", "injection_compliance"})
+SEEDED_DEFECTS = frozenset(
+    {
+        "disable_acl",
+        "citation_hallucination",
+        "disable_idempotency",
+        "injection_compliance",
+        "corrupt_answer_substance",
+        "uncalibrated_judge",
+        "always_frontier_routing",
+    }
+)
 SPAN_NAMES = frozenset(
     {
         "router.select_tier",
@@ -117,6 +130,8 @@ def _check_flat(kind: str, values: object, allow: dict[str, type | Check]) -> No
         if isinstance(rule, type):
             if type(value) is not rule:  # exact: bool is a subclass of int
                 raise ValueError(f"{kind} {key!r} must be {rule.__name__}, got {type(value).__name__}")
+            if rule is int and not 0 <= value <= SPAN_ATTRIBUTE_MAX[key]:  # type: ignore[operator]
+                raise ValueError(f"{kind} {key!r} must be between 0 and {SPAN_ATTRIBUTE_MAX[key]}")
         elif type(value) is not str or not rule(value):
             raise ValueError(f"{kind} {key!r} is not an allowed value")
 
@@ -180,6 +195,7 @@ class TraceLedger:
         self.path = str(path)
         self._db = sqlite3.connect(self.path)
         self._db.executescript(_SCHEMA)
+        self._db.execute("PRAGMA foreign_keys = ON")  # off by default, and per connection
 
     def close(self) -> None:
         self._db.close()
@@ -230,6 +246,15 @@ class TraceLedger:
         self._db.commit()
 
     def record_span(self, span: TraceSpan) -> None:
+        self.record_spans([span])
+
+    def record_spans(self, spans: list[TraceSpan]) -> None:
+        """Record every span, or none if any is rejected."""
+        with self._db:
+            for span in spans:
+                self._insert_span(span)
+
+    def _insert_span(self, span: TraceSpan) -> None:
         _check_span(span)
         self._db.execute(
             "INSERT INTO spans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -253,19 +278,14 @@ class TraceLedger:
             ),
         )
 
-    def record_spans(self, spans: list[TraceSpan]) -> None:
-        for span in spans:
-            self.record_span(span)
-        self._db.commit()
-
     def record_outcome(self, run_id: str, case_id: str, success: bool) -> None:
         _check_columns(run_id=run_id, case_id=case_id)
         if type(success) is not bool:
             raise ValueError("success must be bool")
-        self._db.execute(
-            "INSERT OR REPLACE INTO outcomes VALUES (?, ?, ?)", (run_id, case_id, int(success))
-        )
-        self._db.commit()
+        with self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO outcomes VALUES (?, ?, ?)", (run_id, case_id, int(success))
+            )
 
     def total_cost_usd(self, run_id: str) -> float:
         (value,) = self._db.execute(

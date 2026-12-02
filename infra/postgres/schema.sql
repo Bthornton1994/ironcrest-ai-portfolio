@@ -4,6 +4,8 @@
 -- PARITY TEMPLATE - NOT EXECUTED. Slice E1 runs on SQLite (packages/trace_ledger).
 -- These tables mirror the SQLite ledger; sop_chunks is the pgvector target for
 -- Project 3. Validate against a real Postgres before relying on this file.
+-- Upper bounds on telemetry numbers are enforced by the application (contracts.models and
+-- packages/trace_ledger), not by this DDL.
 
 CREATE EXTENSION IF NOT EXISTS vector;
 

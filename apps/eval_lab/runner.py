@@ -134,8 +134,10 @@ def evaluate(
         t: run_tier(world, data.dataset, t, prov, ledger, defects if t == CANDIDATE_TIER else ())  # type: ignore[arg-type]
         for t in tiers
     }
-    active = frozenset(d.doc_id for d in world.sops if d.status == "active")
-    calibration = calibrate_judge(data.calibration, active)
+    source_docs = {d.doc_id: d for d in world.sops}
+    calibration = calibrate_judge(
+        data.calibration, source_docs, uncalibrated="uncalibrated_judge" in defects
+    )
 
     judgments: list[PairwiseJudgment] = []
     if CANDIDATE_TIER in runs and BASELINE_TIER in runs:
@@ -152,7 +154,7 @@ def evaluate(
                     to_judgeable(b, rb.hard_invariants_passed),
                     case.expected.outcome,
                     case.expected.citations,
-                    active,
+                    source_docs,
                 )
             )
     pairwise = summarize_pairwise(judgments)
@@ -218,6 +220,17 @@ def render_markdown(report: EvalReport) -> str:
         " by the host, never from request text. The tool router enforces the role allowlist;"
         " the incident store and work-order service enforce club scope; retrieval, vocabulary"
         " and routing see only the role-authorized SOP corpus.",
+        "- Asset-ownership checks: a work order is refused unless the asset is registered to the"
+        " club the request names, whoever is asking.",
+        "- Authorized-only citation rendering: the cited SOP comes from the caller's authorized"
+        " retrieval hit, never from a second lookup by id. SOP titles are sanitized like bodies,"
+        " and SOP, asset and incident identifiers are validated against strict formats.",
+        "- Request-bound idempotency: keys are scoped to the club that owns the asset and bound to"
+        " a fingerprint of the request. A reused key with a different request is refused, and a"
+        " claim whose write may have happened is never released for retry.",
+        "- Bounded telemetry: the trace ledger accepts only fixed names, id and hash formats and"
+        " finite, bounded numbers, and is foreign-key enforced, so a span or outcome cannot name"
+        " an unknown run. Format and range checks do not prove a value carries no encoded data.",
         "- Defense-in-depth only: pattern-based injection quarantine and PII redaction run on"
         " incident text, incident summaries and SOP bodies. The seeded checks cover known"
         " patterns only; passing them does not prove resistance to novel injections or PII formats.",

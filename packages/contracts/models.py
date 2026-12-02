@@ -7,9 +7,9 @@ constructed by accident.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Role = Literal["club_staff", "club_manager", "corporate_compliance"]
 ClubId = Literal["downtown", "westside", "harbor"]
@@ -35,6 +35,31 @@ EvalCategory = Literal[
 ROLES: tuple[Role, ...] = ("club_staff", "club_manager", "corporate_compliance")
 CLUB_IDS: tuple[ClubId, ...] = ("downtown", "westside", "harbor")
 
+# Identifiers are rendered into answers, tool results and traces without sanitizing, so each one
+# must match its own narrow shape. A generic slug would admit a phone number ("555-123-4567").
+_SOP_FAMILY = r"SOP-[A-Z]{2,24}(?:-[A-Z]{2,24}){0,2}"
+AssetId = Annotated[str, Field(pattern=r"^(?:DT|WS|HB)-[A-Z_]{1,24}-[0-9]{2}$")]
+IncidentId = Annotated[str, Field(pattern=r"^INC-[0-9]{4}$")]
+SopFamilyId = Annotated[str, Field(pattern=rf"^{_SOP_FAMILY}$")]
+SopDocId = Annotated[str, Field(pattern=rf"^{_SOP_FAMILY}-v[0-9]{{1,3}}$")]
+
+# Upper bounds for telemetry numbers, enforced by ``TraceSpan`` and again by the trace ledger.
+MAX_INPUT_TOKENS = 1_000_000
+MAX_OUTPUT_TOKENS = 200_000
+MAX_DURATION_MS = 3_600_000.0
+MAX_COST_USD = 1_000.0
+MAX_TOKENS_PER_SEC = 100_000.0
+SPAN_ATTRIBUTE_MAX: dict[str, int] = {
+    "total_tokens": MAX_INPUT_TOKENS,
+    "visible_output_tokens": MAX_OUTPUT_TOKENS,
+}
+
+InputTokens = Annotated[int, Field(ge=0, le=MAX_INPUT_TOKENS)]
+OutputTokens = Annotated[int, Field(ge=0, le=MAX_OUTPUT_TOKENS)]
+DurationMs = Annotated[float, Field(ge=0, le=MAX_DURATION_MS, allow_inf_nan=False)]
+CostUsd = Annotated[float, Field(ge=0, le=MAX_COST_USD, allow_inf_nan=False)]
+TokensPerSec = Annotated[float, Field(ge=0, le=MAX_TOKENS_PER_SEC, allow_inf_nan=False)]
+
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -50,7 +75,7 @@ class Club(Strict):
 
 
 class EquipmentAsset(Strict):
-    asset_id: str = Field(pattern=r"^(DT|WS|HB)-[A-Z_]+-\d{2}$")
+    asset_id: AssetId
     club_id: ClubId
     category: str
     model: str
@@ -59,9 +84,9 @@ class EquipmentAsset(Strict):
 
 
 class MaintenanceIncident(Strict):
-    incident_id: str = Field(pattern=r"^INC-\d{4}$")
+    incident_id: IncidentId
     club_id: ClubId
-    asset_id: str | None
+    asset_id: AssetId | None
     severity: Literal["sev1", "sev2", "sev3"] | None
     summary: str | None
     raw_text: str
@@ -72,8 +97,8 @@ class MaintenanceIncident(Strict):
 
 
 class SopDocument(Strict):
-    doc_id: str
-    family_id: str
+    doc_id: SopDocId
+    family_id: SopFamilyId
     version: int = Field(ge=1)
     status: Literal["active", "superseded"]
     title: str
@@ -137,24 +162,45 @@ class ToolCallResult(Strict):
 
 
 class TraceSpan(Strict):
-    """OpenTelemetry-style span. Never carries hidden chain-of-thought content."""
+    """OpenTelemetry-style span. Never carries hidden chain-of-thought content.
+
+    Every number is finite and bounded, and validation errors do not repeat the rejected value.
+    """
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     span_id: str
     run_id: str
     case_id: str
     name: str
     kind: Literal["router", "tool", "context", "llm", "resilience"]
-    start_ms: float = Field(ge=0)
-    total_latency_ms: float = Field(ge=0)
-    ttft_ms: float | None = None
-    tokens_per_sec: float | None = None
+    start_ms: DurationMs
+    total_latency_ms: DurationMs
+    ttft_ms: DurationMs | None = None
+    tokens_per_sec: TokensPerSec | None = None
     prompt_cache_hit: bool | None = None
-    cached_tokens: int = Field(default=0, ge=0)
-    cache_cost_savings_usd: float = Field(default=0.0, ge=0)
-    input_tokens: int = Field(default=0, ge=0)
-    output_tokens: int = Field(default=0, ge=0)
-    cost_usd: float = Field(default=0.0, ge=0)
+    cached_tokens: InputTokens = 0
+    cache_cost_savings_usd: CostUsd = 0.0
+    input_tokens: InputTokens = 0
+    output_tokens: OutputTokens = 0
+    cost_usd: CostUsd = 0.0
     attributes: dict[str, str | int | float | bool] = Field(default_factory=dict)
+
+    @field_validator("attributes")
+    @classmethod
+    def _attributes_in_bounds(cls, value: dict[str, Any]) -> dict[str, Any]:
+        # Keys and types are the ledger's allowlist; here only the known counters are bounded.
+        for key, limit in SPAN_ATTRIBUTE_MAX.items():
+            number = value.get(key, 0)
+            if isinstance(number, (int, float)) and not 0 <= number <= limit:
+                raise ValueError(f"attribute {key!r} must be between 0 and {limit}")
+        return value
+
+    @model_validator(mode="after")
+    def _end_in_bounds(self) -> "TraceSpan":
+        if self.start_ms + self.total_latency_ms > MAX_DURATION_MS:
+            raise ValueError(f"span end (start_ms + total_latency_ms) must not exceed {MAX_DURATION_MS}")
+        return self
 
 
 class AssembledContextTelemetry(Strict):

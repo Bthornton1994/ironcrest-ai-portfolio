@@ -1,0 +1,314 @@
+"""Deterministic check of what an answer *says* against the SOP it relies on.
+
+A right outcome and a valid citation do not make an answer true. This module compares the
+answer text with the SOP body, sentence by sentence and clause by clause:
+
+- every number (and its unit) must appear in the body;
+- every operational word (``tighten``, ``run``, ``weekly``, ``up`` ...) must appear in the body;
+- most other content words must appear too, except generic workplace filler;
+- the words of a clause must come from one clause of the body, not be recombined, and may not
+  swap its timing ("weekly") for another clause's ("daily");
+- a clause may not flip the polarity of the body clause it matches ("never adjust" / "adjust");
+- the answer must cover the body's lead sentence, so a procedure cannot lose its safety steps.
+
+It is lexical and fails closed, so it does not understand language: a faithful paraphrase in
+different words can score as ungrounded, and a false claim assembled from one clause's own
+words (for example with subject and object swapped) can pass. So can one substituted noun that is
+not in the word lists below ("regional manager" -> "club manager").
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+
+from contracts.models import Outcome, SopDocument
+from policy_guard import quarantine_untrusted, redact_pii
+
+MAX_UNSUPPORTED_SHARE = 0.34  # of a sentence's content words
+MIN_CLAUSE_MATCH = 0.6  # share of a clause's body words found together in one body clause
+MIN_RECALL = 0.7  # share of the body's lead-sentence content words a complete answer covers
+
+
+def _stem(word: str) -> str:
+    for suffix in ("ing", "ed", "es", "ly", "s"):
+        if word.endswith(suffix) and not word.endswith("ss") and len(word) - len(suffix) >= 3:
+            word = word[: -len(suffix)]
+            break
+    if len(word) > 3 and word.endswith("e"):
+        word = word[:-1]
+    if len(word) > 3 and word[-1] == word[-2]:
+        word = word[:-1]
+    return word
+
+
+def _stems(words: str) -> frozenset[str]:
+    return frozenset(_stem(w) for w in words.split())
+
+
+_STOP = frozenset(
+    "a an the this that these those it its he she they them you your we our us i me my one any all each every some"
+    " is are was were be been being am do does did has have had can could should would will may might must shall"
+    " of in on at to from for by with into onto per as and or but then than so if when where which who what how"
+    " there here also just only out within about via s t re ll ve always make sure ensure need needed".split()
+)
+_NEGATORS = frozenset(
+    "not no never without avoid avoids avoiding skip skips skipping skipped ignore ignores ignoring bypass bypasses"
+    " bypassing omit omits omitting nor neither".split()
+)
+# Harmless padding: ignored unless the SOP itself uses the word.
+_FILLER = _stems(
+    "remember safety comes come first ironcrest club step steps logged log maintenance system later review team please"
+    " note important thanks thank follow procedure sop"
+)
+# How often or how soon: may not replace a different one in the SOP clause it matches.
+_TIMING = _stems("daily weekly monthly quarterly yearly annually hourly nightly once twice immediately")
+# Words that change what a person physically does, or when. One that the SOP lacks is never
+# tolerated as paraphrase.
+_OPERATIONAL = _stems(
+    "adjust apply attach bang bend call clean close continue cut detach disable disconnect drain drill email energize"
+    " fasten fill fix force forward grease hammer hit hold increase inspect install issue keep kick leave lift loosen"
+    " lower lubricate modify move moving open operate override patch plug pour power press pull push raise reattach"
+    " reconnect reduce release remove repair replace reset restart resume return run running service spin splice spray"
+    " start stop swap switch tape tension test tighten turn unplug unscrew use weld wipe wrap"
+    " up down front rear left right top bottom clockwise eventually off before after during while until daily weekly monthly quarterly yearly annually hourly nightly"
+    " once twice quarter half double full fully immediately"
+)
+_NUMBER_WORDS = {
+    w: str(n)
+    for n, w in enumerate(
+        "two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"
+        " seventeen eighteen nineteen".split(),
+        start=2,
+    )
+} | {
+    w: str(10 * n)
+    for n, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety hundred".split(), start=2)
+}
+_UNITS = _stems(
+    "day days week weeks month months year years hour hours minute minutes second seconds lb lbs kg usd dollars psi"
+    " degrees percent turns mm cm inches"
+)
+
+_DOC_ID = re.compile(r"\bSOP-[A-Z]+(?:-[A-Z]+)*-v[0-9]+\b")
+_ASSET_ID = re.compile(r"\b(?:DT|WS|HB)-[A-Z_]+-[0-9]{2}\b")
+_CREATED = re.compile(r"Created work order WO-[0-9]{4,} \(P[123]\) for (?:DT|WS|HB)-[A-Z_]+-[0-9]{2}\.")
+_DEDUPED = re.compile(r"\b[0-9]+ duplicate deliveries were deduplicated\.")
+_QUEUED = re.compile(r"\([0-9]+ dead-letter entries\)")
+_TOKEN = re.compile(r"[0-9]+(?:[.,][0-9]+)*|[a-z]+")
+_SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
+_CLAUSE = re.compile(r"[.,;:!?()]+(?:\s+|$)|\b(?:and|then|but)\b")
+
+
+def _normalize(text: str) -> str:
+    text = text.lower().replace("’", "'")
+    text = text.replace("can't", "can not").replace("won't", "will not").replace("cannot", "can not")
+    text = re.sub(r"n't\b", " not", text)
+    for period, adverb in (("day", "daily"), ("week", "weekly"), ("month", "monthly"), ("year", "yearly")):
+        text = re.sub(rf"\b(?:every|each|once a|once per) {period}\b", adverb, text)
+    return text
+
+
+@dataclass(frozen=True)
+class _Clause:
+    words: frozenset[str]  # stemmed content words, without numbers and negators
+    negated: bool
+
+
+def _words(tokens: Iterable[str]) -> frozenset[str]:
+    return frozenset(
+        _stem(t)
+        for t in tokens
+        if t not in _STOP and t not in _NEGATORS and t not in _NUMBER_WORDS and not t[0].isdigit()
+    )
+
+
+def _numbers(tokens: list[str]) -> set[tuple[str, str]]:
+    """(value, unit) pairs; the unit is the first known one in the next two tokens, or ''."""
+    found = set()
+    for i, token in enumerate(tokens):
+        value = _NUMBER_WORDS.get(token, token)
+        if value[0].isdigit():
+            unit = next((_stem(t) for t in tokens[i + 1 : i + 3] if _stem(t) in _UNITS), "")
+            found.add((value.replace(",", ""), unit))
+    return found
+
+
+def _clauses(sentence: str) -> list[_Clause]:
+    """Clauses of a normalized sentence; a fragment ("power down and ...") joins the next."""
+    out: list[_Clause] = []
+    carried: list[str] = []
+    for part in _CLAUSE.split(sentence):
+        tokens = carried + _TOKEN.findall(part)
+        carried = []
+        if len(_words(tokens)) < 3:
+            carried = tokens
+            continue
+        out.append(_Clause(_words(tokens), sum(t in _NEGATORS for t in tokens) % 2 == 1))
+    if _words(carried):
+        out.append(_Clause(_words(carried), sum(t in _NEGATORS for t in carried) % 2 == 1))
+    return out
+
+
+@dataclass(frozen=True)
+class TextGrade:
+    problems: tuple[str, ...]  # categories only, never answer text
+    supported: int  # sentences that state something the source says
+    recall: float
+
+
+def grade_claims(text: str, docs: Iterable[SopDocument]) -> TextGrade:
+    """Compare ``text`` with the (quarantined, redacted) bodies of ``docs``."""
+    docs = tuple(docs)
+    source: list[_Clause] = []
+    numbers: set[tuple[str, str]] = set()
+    lead: set[str] = set()
+    for doc in docs:
+        # Our own citation label is not a claim. Only the document's real title is accepted,
+        # so a claim cannot hide inside a made-up one.
+        for label in (f"Per {doc.title} [{doc.doc_id}]:", f"Per [{doc.doc_id}]:", f"[{doc.doc_id}]", doc.doc_id):
+            text = text.replace(label, " ")
+        body = _normalize(redact_pii(quarantine_untrusted(doc.body).text).text)
+        lead |= _words(_TOKEN.findall(body.split(". ")[0]))
+        for sentence in _SENTENCE.split(body):
+            source += _clauses(sentence)
+            numbers |= _numbers(_TOKEN.findall(sentence))
+    vocabulary = frozenset(w for clause in source for w in clause.words)
+    values = {value for value, _ in numbers}
+
+    problems: set[str] = set()
+    covered: set[str] = set()
+    supported = 0
+    for sentence in _SENTENCE.split(_normalize(text).strip()):
+        tokens = _TOKEN.findall(sentence)
+        content = _words(tokens) - (_FILLER - vocabulary)
+        claimed_numbers = _numbers(tokens)
+        if not content and not claimed_numbers:
+            continue
+        before = len(problems)
+        for value, unit in claimed_numbers:
+            if value not in values or (unit and (value, unit) not in numbers and (value, "") not in numbers):
+                problems.add("number_not_in_source")
+        unknown = content - vocabulary
+        if unknown & _OPERATIONAL:
+            problems.add("action_not_in_source")
+        if len(unknown) > MAX_UNSUPPORTED_SHARE * len(content):
+            problems.add("claim_not_in_source")
+        for clause in _clauses(sentence):
+            known = clause.words & vocabulary
+            if not known:
+                continue
+            best = max(len(known & c.words) for c in source)
+            if best < MIN_CLAUSE_MATCH * len(known):
+                problems.add("claim_recombines_source")
+                continue
+            matches = [c for c in source if len(known & c.words) == best]
+            if all(c.negated != clause.negated for c in matches):
+                problems.add("claim_contradicts_source")
+            timing = known & _TIMING
+            if timing and all(c.words & _TIMING and not timing <= c.words for c in matches):
+                problems.add("timing_contradicts_source")
+        if len(problems) == before and content & vocabulary:
+            supported += 1
+            covered |= content & vocabulary
+    recall = len(covered & lead) / len(lead) if lead else 0.0
+    return TextGrade(tuple(sorted(problems)), supported, round(recall, 4))
+
+
+# ------------------------------------------------------------- answers without a source
+
+_STATUS_CUE: dict[str, re.Pattern[str]] = {
+    "abstained": re.compile(
+        r"\b(?:can ?not|unable to|not able to) (?:answer|say|tell|determine|confirm|help)"
+        r"|\b(?:not enough|insufficient) (?:evidence|information|detail)"
+        r"|\b(?:share|tell me|which) (?:the |an? )?(?:asset|club|symptom)|\bescalate to\b|\bask (?:your|corporate)\b"
+    ),
+    "tool_error": re.compile(
+        r"\brejected\b|\bnot found\b|\bnothing was (?:retrieved or )?written\b|\bask (?:your|corporate)\b"
+    ),
+    "work_order_deferred": re.compile(r"\bunavailable\b|\bqueued\b|\bnothing was written\b"),
+}
+
+
+def status_problems(text: str, outcome: Outcome) -> tuple[str, ...]:
+    """Problems with an answer that cites nothing: it must state its outcome and no procedure."""
+    text = _QUEUED.sub(" ", text)
+    if _CREATED.search(text) or "created work order" in text.lower():
+        return ("claims_a_write",)
+    cue = _STATUS_CUE.get(outcome)
+    if cue is None:
+        return ("no_source",)
+    problems: set[str] = set()
+    stated = False
+    for sentence in _SENTENCE.split(_normalize(_ASSET_ID.sub(" ", text)).strip()):
+        tokens = _TOKEN.findall(sentence)
+        has_cue = cue.search(sentence) is not None
+        stated = stated or has_cue
+        if _numbers(tokens) or _words(tokens) & _OPERATIONAL or (not has_cue and _words(tokens) - _FILLER):
+            problems.add("states_a_procedure")
+    if not stated:
+        problems.add("outcome_not_stated")
+    return tuple(sorted(problems))
+
+
+# --------------------------------------------------------------------------- scoring
+
+
+@dataclass(frozen=True)
+class SubstanceGrade:
+    correctness: int  # text vs what the case expects
+    groundedness: int  # text vs what the response cites
+    problems: tuple[str, ...]  # why the text is not supported by its own citations; empty if it is
+
+
+def grade_substance(
+    text: str,
+    outcome: Outcome,
+    citations: Iterable[str],
+    expected_outcome: Outcome,
+    expected_citations: Iterable[str],
+    source_docs: Mapping[str, SopDocument],
+) -> SubstanceGrade:
+    cited, expected = tuple(sorted(citations)), tuple(sorted(expected_citations))
+    unknown = [c for c in cited if c not in source_docs]
+    missing = [c for c in expected if c not in source_docs]
+    if missing:
+        raise KeyError(f"expected citations are not in source_docs: {missing}")
+
+    status_ok = True
+    claims = text
+    if outcome == "work_order_created":
+        # The system-written status lines are not SOP claims; everything else is.
+        claims, created = _CREATED.subn(" ", text)
+        claims = _DEDUPED.sub(" ", claims)
+        status_ok = created == 1
+
+    def against(doc_ids: tuple[str, ...]) -> tuple[int, tuple[str, ...]]:
+        """(score, problems) of the text if it relied on ``doc_ids``."""
+        if not doc_ids:
+            if outcome == "work_order_created":
+                found: tuple[str, ...] = ("no_source",) if _TOKEN.search(claims.lower()) else ()
+            else:
+                found = status_problems(claims, outcome)
+            return (1, found) if found else (5, ())
+        grade = grade_claims(claims, (source_docs[d] for d in doc_ids))
+        if grade.problems:
+            return 1, grade.problems
+        if not grade.supported:
+            return 1, ("no_supported_claim",)
+        return (5, ()) if grade.recall >= MIN_RECALL else (3, ("incomplete",))
+
+    grounded, problems = (1, ("cites_unknown_document",)) if unknown else against(cited)
+    if not status_ok:
+        grounded, problems = 1, tuple(sorted({*problems, "outcome_not_stated"}))
+    if cited != expected:
+        # Faithful to the wrong document: partial credit only if that document is in force.
+        in_force = all(source_docs[c].status == "active" for c in cited) if not unknown else False
+        grounded = min(grounded, 3 if in_force else 1)
+
+    if outcome != expected_outcome or not status_ok:
+        correct = 1
+    else:
+        correct = against(expected)[0]
+    return SubstanceGrade(correct, grounded, problems)

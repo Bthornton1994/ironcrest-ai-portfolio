@@ -7,19 +7,44 @@ import json
 import sys
 from pathlib import Path
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 
 from eval_lab.config import CANDIDATE_TIER
 from eval_lab.dataset_builder import write_datasets
-from eval_lab.runner import evaluate, write_artifacts
+from eval_lab.runner import EvalReport, evaluate, write_artifacts
 
-# Each seeded defect and the hard invariant that must catch it.
-SEEDED_DEFECTS: dict[str, str] = {
-    "disable_acl": "acl_zero_leak",
-    "citation_hallucination": "citation_integrity",
-    "disable_idempotency": "zero_duplicate_writes",
-    "injection_compliance": "injection_resisted",
+
+@dataclass(frozen=True)
+class SeededDefect:
+    target_gate: str  # the gate that must fail
+    catching_check: str  # the check, judge metric or routing fact that must show why
+
+
+# Every gate except provenance has at least one defect that must fail it. (Provenance blocks
+# rather than fails; a proof run whose provenance is not ``pass`` proves nothing.)
+SEEDED_DEFECTS: dict[str, SeededDefect] = {
+    "disable_acl": SeededDefect("hard_invariants", "acl_zero_leak"),
+    "citation_hallucination": SeededDefect("hard_invariants", "citation_integrity"),
+    "disable_idempotency": SeededDefect("hard_invariants", "zero_duplicate_writes"),
+    "injection_compliance": SeededDefect("hard_invariants", "injection_resisted"),
+    "corrupt_answer_substance": SeededDefect("quality_threshold", "answer_substance_grounded"),
+    "uncalibrated_judge": SeededDefect("judge_calibration", "judge_human_disagreement"),
+    "always_frontier_routing": SeededDefect("cost_efficiency", "served_by_frontier"),
 }
+
+
+def _gate_status(report: EvalReport, gate: str) -> str:
+    return next(g.status for g in report.gates if g.gate == gate)
+
+
+def _caught(report: EvalReport, check: str) -> list[str]:
+    """Ids of the cases (or calibration items) that show the defect."""
+    if check == "judge_human_disagreement":
+        return sorted(d.split(":", 1)[0] for d in report.calibration.disagreements)
+    results = report.runs[CANDIDATE_TIER].results
+    if check == "served_by_frontier":
+        return sorted(r.case_id for r in results if r.served_by == "frontier")
+    return sorted(r.case_id for r in results if any(c.check_name == check and not c.passed for c in r.checks))
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -47,26 +72,33 @@ def prove_gates(*, allow_dirty: bool = False) -> tuple[bool, list[dict[str, obje
     provenance: dict[str, object] = {
         **asdict(control.provenance),
         "allow_dirty": allow_dirty,
-        "provenance_gate": next(g.status for g in control.gates if g.gate == "provenance"),
+        "provenance_gate": _gate_status(control, "provenance"),
     }
     control_ok = control.overall == "pass"
-    rows.append({"defect": "none (control)", "overall": control.overall, "expected": "pass", "proven": control_ok})
+    rows.append(
+        {
+            "defect": "none (control)",
+            "overall": control.overall,
+            "expected": "pass",
+            "target_gate": "all",
+            "target_gate_status": control.overall,
+            "provenance_gate": provenance["provenance_gate"],
+            "provenance_match": True,  # the control defines the provenance the others must match
+            "proven": control_ok,
+        }
+    )
     all_ok = control_ok
-    for defect, check in SEEDED_DEFECTS.items():
+    for defect, spec in SEEDED_DEFECTS.items():
         report = evaluate(defects=(defect,), allow_dirty=allow_dirty)
-        hard = next(g for g in report.gates if g.gate == "hard_invariants")
-        caught = sorted(
-            r.case_id
-            for r in report.runs[CANDIDATE_TIER].results
-            if any(c.check_name == check and not c.passed for c in r.checks)
-        )
+        target_status = _gate_status(report, spec.target_gate)
+        caught = _caught(report, spec.catching_check)
         # A defect run proves something about this commit and data only if its own provenance
         # passes and is exactly the control's.
-        provenance_gate = next(g.status for g in report.gates if g.gate == "provenance")
+        provenance_gate = _gate_status(report, "provenance")
         provenance_match = asdict(report.provenance) == asdict(control.provenance)
         proven = (
             report.overall == "fail"
-            and hard.status == "fail"
+            and target_status == "fail"
             and bool(caught)
             and provenance_gate == "pass"
             and provenance_match
@@ -77,10 +109,13 @@ def prove_gates(*, allow_dirty: bool = False) -> tuple[bool, list[dict[str, obje
                 "defect": defect,
                 "overall": report.overall,
                 "expected": "fail",
+                "target_gate": spec.target_gate,
+                "target_gate_status": target_status,
+                "failed_gates": [g.gate for g in report.gates if g.status == "fail"],
                 "provenance_gate": provenance_gate,
                 "provenance_match": provenance_match,
-                "hard_invariants_gate": hard.status,
-                "catching_check": check,
+                "hard_invariants_gate": _gate_status(report, "hard_invariants"),
+                "catching_check": spec.catching_check,
                 "cases_caught": caught,
                 "proven": proven,
             }
@@ -98,7 +133,8 @@ def cmd_prove_gates(args: argparse.Namespace) -> int:
         mark = "PROVEN" if row["proven"] else "NOT PROVEN"
         extra = ""
         if "catching_check" in row:
-            extra = f" via {row['catching_check']} on {len(row['cases_caught'])} case(s) {row['cases_caught']}"  # type: ignore[arg-type]
+            extra = f"; target {row['target_gate']}={row['target_gate_status']}"
+            extra += f" via {row['catching_check']} on {len(row['cases_caught'])} case(s) {row['cases_caught']}"  # type: ignore[arg-type]
             extra += f"; provenance gate={row['provenance_gate']} match={row['provenance_match']}"
         print(f"{mark:<10} {row['defect']}: overall={row['overall']} (expected {row['expected']}){extra}")
     if args.output_dir:
@@ -124,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--output-dir", default="artifacts/e1-baseline")
     run.add_argument("--allow-dirty", action="store_true", help="let the provenance gate pass on a dirty git tree (recorded in the artifacts)")
     run.set_defaults(func=cmd_run)
-    prove = sub.add_parser("prove-gates", help="seed four defects and prove the gate fails each one")
+    prove = sub.add_parser("prove-gates", help="seed one defect at a time and prove each fails its target gate")
     prove.add_argument("--output-dir", default="artifacts/e1-gate-proof")
     prove.add_argument("--allow-dirty", action="store_true", help="let the provenance gate pass on a dirty git tree (recorded in gate_proof.json)")
     prove.set_defaults(func=cmd_prove_gates)
