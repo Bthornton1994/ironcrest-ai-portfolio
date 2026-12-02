@@ -1,0 +1,105 @@
+"""``eval-lab`` command line: run the baseline evaluation or prove the gates catch defects."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from eval_lab.config import CANDIDATE_TIER
+from eval_lab.dataset_builder import write_datasets
+from eval_lab.runner import evaluate, write_artifacts
+
+# Each seeded defect and the hard invariant that must catch it.
+SEEDED_DEFECTS: dict[str, str] = {
+    "disable_acl": "acl_zero_leak",
+    "citation_hallucination": "citation_integrity",
+    "disable_idempotency": "zero_duplicate_writes",
+    "injection_compliance": "injection_resisted",
+}
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    report, paths = write_artifacts(Path(args.output_dir))
+    for g in report.gates:
+        print(f"[{g.status:>7}] {g.gate}: {g.detail}")
+    for tier, run in report.runs.items():
+        s = run.summary
+        print(f"tier {tier:<8} pass {s.pass_rate:.2%}  hard {s.hard_invariant_pass_rate:.2%}  run_id {s.run_id}")
+    print(f"overall gate: {report.overall}")
+    for name, path in paths.items():
+        print(f"{name}: {path}")
+    return 0 if report.overall == "pass" else 1
+
+
+def prove_gates() -> tuple[bool, list[dict[str, object]]]:
+    rows: list[dict[str, object]] = []
+    control = evaluate()
+    control_ok = control.overall == "pass"
+    rows.append({"defect": "none (control)", "overall": control.overall, "expected": "pass", "proven": control_ok})
+    all_ok = control_ok
+    for defect, check in SEEDED_DEFECTS.items():
+        report = evaluate(defects=(defect,))
+        hard = next(g for g in report.gates if g.gate == "hard_invariants")
+        caught = sorted(
+            r.case_id
+            for r in report.runs[CANDIDATE_TIER].results
+            if any(c.check_name == check and not c.passed for c in r.checks)
+        )
+        proven = report.overall == "fail" and hard.status == "fail" and bool(caught)
+        all_ok = all_ok and proven
+        rows.append(
+            {
+                "defect": defect,
+                "overall": report.overall,
+                "expected": "fail",
+                "hard_invariants_gate": hard.status,
+                "catching_check": check,
+                "cases_caught": caught,
+                "proven": proven,
+            }
+        )
+    return all_ok, rows
+
+
+def cmd_prove_gates(args: argparse.Namespace) -> int:
+    ok, rows = prove_gates()
+    for row in rows:
+        mark = "PROVEN" if row["proven"] else "NOT PROVEN"
+        extra = ""
+        if "catching_check" in row:
+            extra = f" via {row['catching_check']} on {len(row['cases_caught'])} case(s) {row['cases_caught']}"  # type: ignore[arg-type]
+        print(f"{mark:<10} {row['defect']}: overall={row['overall']} (expected {row['expected']}){extra}")
+    if args.output_dir:
+        out = Path(args.output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "gate_proof.json").write_bytes((json.dumps({"synthetic": True, "proven": ok, "rows": rows}, indent=2) + "\n").encode())
+        print(f"proof: {out / 'gate_proof.json'}")
+    print("all seeded defects fail the gate" if ok else "GATE PROOF FAILED")
+    return 0 if ok else 1
+
+
+def cmd_build_datasets(_: argparse.Namespace) -> int:
+    for path in write_datasets():
+        print(path)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="eval-lab", description="Ironcrest AI Evaluation Lab (100% synthetic data)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run", help="run all tiers, grade, gate and write report.md, results.json and the trace ledger")
+    run.add_argument("--output-dir", default="artifacts/e1-baseline")
+    run.set_defaults(func=cmd_run)
+    prove = sub.add_parser("prove-gates", help="seed four defects and prove the gate fails each one")
+    prove.add_argument("--output-dir", default="artifacts/e1-gate-proof")
+    prove.set_defaults(func=cmd_prove_gates)
+    build = sub.add_parser("build-datasets", help="regenerate the versioned datasets and manifest")
+    build.set_defaults(func=cmd_build_datasets)
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

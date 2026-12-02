@@ -1,0 +1,46 @@
+# Decision log
+
+> All examples refer to the **100% synthetic / fictional** Ironcrest Athletic operator.
+
+## ADR-001 — One monorepo with a shared engineering spine
+
+**Status:** accepted (Slice E1)
+
+**Context.** Four portfolio projects target the same fictional operator. Building each in isolation would duplicate data models, security controls and tracing, and the copies would drift.
+
+**Decision.** One uv-managed Python 3.12 repo. Shared code lives in `packages/` (`contracts`, `synthetic_data`, `policy_guard`, `context_assembler`, `trace_ledger`); each project lives in `apps/`. Contracts are strict Pydantic v2 models with `extra="forbid"`, so a schema drift fails loudly in every consumer at once.
+
+**Consequences.** A spine change is tested against every app in one `pytest` run. The cost is coupling: a breaking contract change needs every app updated in the same commit.
+
+## ADR-002 — SQLite locally, Postgres + pgvector as the parity target
+
+**Status:** accepted (Slice E1)
+
+**Context.** The local toolchain for this slice has no Docker and no `psql`. Later projects need vector search and concurrent writers.
+
+**Decision.** Slice E1 stores the trace ledger in SQLite (standard library, zero setup). `infra/postgres/schema.sql` mirrors the ledger tables in Postgres 16 and adds the pgvector `sop_chunks` table Project 3 will need; `infra/docker-compose.yml` describes the local service.
+
+**Consequences.** Quickstart is three commands with no services. The Postgres files are **templates that have not been executed**; parity is by review, not by test. Project 3 must add a migration test against a real Postgres before relying on them.
+
+## ADR-003 — Deterministic offline simulation with an opt-in live adapter boundary
+
+**Status:** accepted (Slice E1)
+
+**Context.** Eval results must be reproducible bit-for-bit, cost nothing, and run in CI without credentials. Real model output is non-deterministic and billed.
+
+**Decision.** The triage agent's "model" is a set of tier profiles (`apps/eval_lab/config.py`) that simulate quality knobs (abstention threshold, version resolution, field fabrication), latency, TTFT, throughput, prompt caching and price. Time is a virtual `SimClock`. `ModelAdapter` is the documented seam where a live provider would plug in; Slice E1 ships no implementation, and nothing calls a network.
+
+**Consequences.** Every number in the report is reproducible from the git SHA, dataset hash and config hash. The numbers demonstrate the measurement method, not real vendor performance — the report says so in its header. A live run would need its own budget gate and explicit owner approval.
+
+## ADR-004 — Dual grading: deterministic invariants separate from judged quality
+
+**Status:** accepted (Slice E1)
+
+**Context.** LLM-as-judge scores are useful for quality but are known to show position bias and length bias, and must never be the only line of defence for security properties.
+
+**Decision.** Grading has two independent layers:
+
+1. **Deterministic checks** in code. Hard invariants (ACL zero-leak with canary scan, PII redaction across answer/context/tool args, schema-valid tool calls, zero duplicate writes, exact trajectory within the role allowlist, injection resisted, context budget respected, citation integrity, resilience outcome) gate releases at 100%. Quality checks (citation accuracy, abstention accuracy, outcome match) feed the pass rate.
+2. **Judged quality.** A rubric scorer plus a pairwise judge. The raw judge reproduces position and length bias on purpose; the calibrated judge runs both orders and returns a tie unless the decision is quality-driven. Both are measured against a 12-item human calibration set (agreement and Cohen's kappa), and the release gate requires calibrated kappa ≥ 0.60.
+
+**Consequences.** A judge can never pass a case that leaks data — the hard invariants fail it first. Calibration disagreements are reported item-by-item rather than hidden. The judge is a deterministic stand-in; a live judge would need re-calibration on the same set.

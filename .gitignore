@@ -1,0 +1,6 @@
+artifacts/
+.venv/
+__pycache__/
+*.db
+*.sqlite
+.pytest_cache/
