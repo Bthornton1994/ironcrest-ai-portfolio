@@ -142,3 +142,5 @@
 **Decision.** For `work_order_deferred`, the grader removes only the exact clauses it knows: the outage, the queued request, "nothing was written" (calibration item H08), and the attempt, other-delivery, replay and reconciliation clauses of ADR-010. Anything left in any sentence fails, including numbers, negators and stop words, unless it is "and", "but" or listed filler. The advice clauses alone do not state the outcome. The agent's answer and the datasets are unchanged.
 
 **Consequences.** A correct deferred answer in other words now fails, so a change to the agent's wording needs a matching change here. The other answers without citations, `abstained` and `tool_error`, still use the looser sentence-level cue: numbers and listed actions fail there, but other words beside a cue are not checked.
+
+**Amendment (Pass 9 after review).** Filler is no longer excused in a deferred answer; only "and" and "but" may be left over. The filler word "note" has the same stem as "not", so "Preserve the original idempotency key for replay—not" passed. Filler such as "logged" could also add a claim.

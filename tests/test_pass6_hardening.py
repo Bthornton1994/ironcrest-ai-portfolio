@@ -401,6 +401,12 @@ UNSAFE_DEFERRED = [
     f"{OUTAGE_TEXT} Do not preserve the original idempotency key for replay.",
     f"{OUTAGE_TEXT} {KEEP_KEY}, and {RECONCILE}, but you may.",
     f"{OUTAGE_TEXT} Nothing was written? No.",
+    # "not" must not pass as the filler word "note", which has the same stem; nor may filler add a claim.
+    "The work-order API is unavailable. Preserve the original idempotency key for replay—not.",
+    f"{OUTAGE_TEXT} {KEEP_KEY}—not.",
+    f"{OUTAGE_TEXT} This attempt wrote nothing—not.",
+    f"{OUTAGE_TEXT} Not.",
+    f"{OUTAGE_TEXT} Logged.",
     # Numbers and actions.
     f"{OUTAGE_TEXT} Nothing was written, and wait 5 minutes.",
     f"{OUTAGE_TEXT} This attempt wrote nothing, but restart the treadmill.",

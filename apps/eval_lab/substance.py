@@ -299,7 +299,8 @@ _STATUS_CUE: dict[str, re.Pattern[str]] = {
     ),
 }
 # A deferred answer tells the operator what to do next, so a cue excuses only its own words there.
-# These whole clauses may accompany one; whatever is left may only join them or be filler.
+# These whole clauses may accompany one; whatever is left may only join them. Filler is not excused:
+# "logged" would add a claim, and "note" has the same stem as "not".
 _DEFERRED_ADVICE = re.compile(
     r"\banother delivery with the same idempotency key may still be in progress or complete\b"
     r"|\bpreserve the original idempotency key for replay\b"
@@ -311,7 +312,7 @@ _DEFERRED_JOINERS = frozenset({"and", "but"})
 def _beyond_deferred_clauses(sentence: str) -> bool:
     """Whether a normalized sentence says more than the known clauses. Even stop words count: "but you may" does."""
     rest = _DEFERRED_ADVICE.sub(" ", _STATUS_CUE["work_order_deferred"].sub(" ", sentence))
-    return any(t not in _DEFERRED_JOINERS and _stem(t) not in _FILLER for t in _TOKEN.findall(rest))
+    return any(t not in _DEFERRED_JOINERS for t in _TOKEN.findall(rest))
 
 
 def status_problems(text: str, outcome: Outcome) -> tuple[str, ...]:
