@@ -118,3 +118,17 @@
 - `IdempotencyPendingError` stays non-transient, so it is never retried or dead-lettered. It carries `counts_as_breaker_failure`, set only when this call's own write hit a transient upstream failure. That failure counts towards opening the breaker and re-opens it from half-open.
 
 **Consequences.** Every request costs a store lookup even while the breaker is open. A refused request holds its claim for a moment, so a concurrent duplicate may wait for it, or report an unknown status if the wait runs out. "Nothing was written" is true of the refused request when it is refused; another delivery of the same key can still write afterwards, so a dead letter must be replayed with its original key.
+
+## ADR-010 — A deferred answer speaks only for its own attempt
+
+**Status:** accepted (Slice E1, Pass 7 after review)
+
+**Context.** A work-order request that is refused by the breaker, or fails before its write, releases its claim. Another delivery of the same key can then claim it and write before the first caller queues its dead letter and answers. ADR-009 recorded that limit, but the answer still said "Nothing was written" without qualification. An operator who believed it and submitted a new key could create a duplicate work order.
+
+**Decision.**
+
+- The `work_order_deferred` answer says that this attempt wrote nothing and that another delivery with the same idempotency key may still be in progress or complete. It tells the operator to preserve the original key for replay, and not to submit a new key without first reconciling existing work orders.
+- The claim is still released and the request is still dead-lettered with its original key. Holding the claim would block safe retries, and checking the store again before answering would only narrow the window.
+- The grader recognizes the two new status sentences. The datasets are unchanged, so calibration item H08 keeps the old wording as a synthetic example.
+
+**Consequences.** The answer is longer and asks the operator to check even when no other delivery exists. The protection depends on the original key being replayed against the same store: a new key is a new request and is not deduplicated. The grader accepts both the old and the new wording, so tests, not the quality gate, keep the agent from returning to the old one.

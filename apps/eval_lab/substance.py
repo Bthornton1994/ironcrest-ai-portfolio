@@ -293,7 +293,10 @@ _STATUS_CUE: dict[str, re.Pattern[str]] = {
         r"\brejected\b|\bnot found\b|\bnothing was (?:retrieved or )?written\b|\bask (?:your|corporate)\b"
         r"|\bwrite status\b.*\bunknown\b|\bmay or may not have been written\b|\breconcile\b"
     ),
-    "work_order_deferred": re.compile(r"\bunavailable\b|\bqueued\b|\bnothing was written\b"),
+    "work_order_deferred": re.compile(
+        r"\bunavailable\b|\bqueued\b|\bnothing was written\b"
+        r"|\bthis attempt wrote nothing\b|\bpreserve the original idempotency key\b"
+    ),
 }
 
 

@@ -428,10 +428,15 @@ class TriageAgent:
                     if dups:
                         lines.append(f"{dups} duplicate deliveries were deduplicated.")
                 else:
+                    # The claim was released, so another delivery of this key may write at any time:
+                    # speak only for this attempt, and steer the operator away from a new key.
                     outcome = "work_order_deferred"
                     lines.append(
                         f"The work-order API is unavailable; the request for {asset} is queued for "
-                        f"retry ({len(service.dlq)} dead-letter entries). Nothing was written."
+                        f"retry ({len(service.dlq)} dead-letter entries). This attempt wrote nothing, but "
+                        "another delivery with the same idempotency key may still be in progress or complete. "
+                        "Preserve the original idempotency key for replay, and do not submit a new key without "
+                        "first reconciling existing work orders."
                     )
             else:
                 outcome = "abstained"

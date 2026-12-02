@@ -173,7 +173,7 @@ class WorkOrderService:
         try:
             return call_upstream() if breaker is None else breaker.call(call_upstream)
         except BaseException:
-            # Refused by the breaker or failed on the way: nothing was written, so free the key.
+            # Refused by the breaker or failed on the way: this attempt wrote nothing, so free the key.
             # Once the write has started it may exist, whatever the exception type: keep the claim.
             if not write_started:
                 self.idempotency.release(key, claim.token)

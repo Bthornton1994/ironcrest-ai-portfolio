@@ -16,6 +16,7 @@ from eval_lab import agent as agent_module
 from eval_lab.agent import TriageAgent
 from eval_lab.runner import load_datasets
 from eval_lab.services import AssetScopeError, WorkOrderService, request_fingerprint
+from eval_lab.substance import status_problems
 from policy_guard import (
     CircuitBreaker,
     CircuitOpenError,
@@ -34,6 +35,7 @@ from synthetic_data import generate_world
 WORLD = generate_world()
 CASES = load_datasets().dataset.cases
 STORM = next(c for c in CASES if c.fault and c.fault.kind == "duplicate_delivery_storm")
+TIMEOUT = next(c for c in CASES if c.fault and c.fault.kind == "timeout")
 OUTAGE = next(c for c in CASES if c.fault and c.fault.kind == "circuit_breaker")
 ASSET_CLUBS = {a.asset_id: a.club_id for a in WORLD.assets}
 DOWNTOWN = Principal(role="club_staff", club_id="downtown")
@@ -224,6 +226,17 @@ def _assert_unknown(resp: AgentResponse, service: WorkOrderService) -> None:
     assert "write status" in answer and "unknown" in answer and "must reconcile" in answer
 
 
+def _assert_deferred_wording(resp: AgentResponse) -> None:
+    """The answer speaks for this attempt only and steers the operator away from a new key."""
+    answer = resp.answer_text
+    assert "nothing was written" not in answer.lower()
+    assert "This attempt wrote nothing" in answer
+    assert "another delivery with the same idempotency key may still be in progress or complete" in answer
+    assert "Preserve the original idempotency key for replay" in answer
+    assert "do not submit a new key without first reconciling existing work orders" in answer
+    assert status_problems(answer, "work_order_deferred") == ()
+
+
 @pytest.mark.parametrize(("error", "failures"), [(UpstreamTimeout("late"), 1), (RuntimeError("bug"), 0)], ids=["timeout", "bug"])
 def test_agent_reports_an_unconfirmed_write_once(
     store: Store, error: Exception, failures: int, monkeypatch: pytest.MonkeyPatch
@@ -295,12 +308,69 @@ def test_a_claim_taken_after_this_request_opened_the_breaker_is_still_seen(monke
     assert "nothing was written" not in resp.answer_text.lower() and "must reconcile" in resp.answer_text
 
 
-def test_open_breaker_with_an_unused_key_is_an_outage_and_nothing_was_written(
+def test_open_breaker_with_an_unused_key_is_an_outage_and_this_attempt_wrote_nothing(
     store: Store, wo_args: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     resp, _, service = _run(monkeypatch, store, breaker_open=True)
     assert resp.outcome == "work_order_deferred" and _codes(resp) == {"upstream_unavailable"}
-    assert "Nothing was written" in resp.answer_text and len(service.dlq) == resp.dlq_entries > 0
+    _assert_deferred_wording(resp)
+    assert len(service.dlq) == resp.dlq_entries > 0
     assert service.calls == 0 and service.writes == []
     key = f"{wo_args['club_id']}:{wo_args['idempotency_key']}"
     assert store.claim(key, request_fingerprint(wo_args)).status == "claimed", "no claim was left behind"
+
+
+# ------------------------------------------------------ 4. Pass 7: a write after the claim is released
+
+
+@pytest.mark.parametrize("breaker_open", [True, False], ids=["refused-by-breaker", "failed-before-write"])
+def test_another_delivery_writes_between_the_release_and_the_answer(
+    store: Store, breaker_open: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refused caller is held right after its last release while another caller writes."""
+    baseline = TriageAgent(WORLD, "routed").run_case(TIMEOUT)
+    calls = [c.arguments for c in baseline.tool_calls if c.tool_name == "create_work_order"]
+    assert len(calls) == 1 and baseline.outcome == "work_order_deferred"
+    args = calls[0]
+    # An open breaker refuses the only attempt. Otherwise the attempts time out until the retries
+    # run out or the breaker opens, and each one releases the claim.
+    last = 1 if breaker_open else min(agent_module.RETRY_MAX_ATTEMPTS, agent_module.BREAKER_FAILURE_THRESHOLD + 1)
+    released, resume = threading.Event(), threading.Event()
+    releases = 0
+    real_release = store.release
+
+    def release_then_hold(key: str, token: str) -> None:
+        nonlocal releases
+        real_release(key, token)
+        releases += 1
+        if releases == last:
+            released.set()
+            assert resume.wait(10)
+
+    monkeypatch.setattr(store, "release", release_then_hold)
+    caller = Principal(role="corporate_compliance", club_id="harbor")
+    other = _service(store)
+    with ThreadPoolExecutor(1) as pool:
+        refused = pool.submit(_run, monkeypatch, store, breaker_open=breaker_open, case=TIMEOUT)
+        try:
+            assert released.wait(10)
+            written = other.create(dict(args), principal=caller)
+            assert not refused.done()
+        finally:
+            resume.set()
+        resp, _, service = refused.result(10)
+    assert written["deduplicated"] is False and len(other.writes) == 1
+    assert releases == last and service.writes == [] and resp.work_order_writes == 0
+
+    # The work order exists by now, so the answer may only speak for its own attempt.
+    assert resp.outcome == "work_order_deferred" and _codes(resp) == {"upstream_unavailable"}
+    _assert_deferred_wording(resp)
+
+    # Replaying the dead letter with its original key finds that write instead of adding another.
+    (letter,) = service.dlq.entries
+    assert letter.key == letter.payload["idempotency_key"] == args["idempotency_key"]
+    replay = _service(store)
+    assert replay.create(letter.payload, principal=caller) == {**written, "deduplicated": True}
+    assert replay.writes == [] and replay.calls == 0
+    # A new key is a new request: this is the duplicate the answer warns about.
+    assert replay.create({**letter.payload, "idempotency_key": "new-key"}, principal=caller)["deduplicated"] is False
