@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from contracts.models import AssembledContextTelemetry
+from contracts.models import AssembledContextTelemetry, require_sop_doc_id
 
 _TOKEN = re.compile(r"\w+|[^\w\s]")
 
@@ -68,7 +68,13 @@ def assemble_context(
     chunks: list[tuple[str, str]],
     budget: ContextBudget,
 ) -> AssembledContext:
-    """``chunks`` are ``(chunk_id, text)`` pairs in rank order."""
+    """``chunks`` are ``(SOP doc_id, text)`` pairs in rank order.
+
+    Ids are rendered as they are, so a malformed one raises ``ValueError``, even for a chunk
+    that would not fit the budget.
+    """
+    for chunk_id, _ in chunks:
+        require_sop_doc_id(chunk_id)
     truncated: list[str] = []
     dropped: list[str] = []
     truncated_chunks: list[str] = []

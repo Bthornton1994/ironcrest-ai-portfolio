@@ -224,10 +224,12 @@ def render_markdown(report: EvalReport) -> str:
         " club the request names, whoever is asking.",
         "- Authorized-only citation rendering: the cited SOP comes from the caller's authorized"
         " retrieval hit, never from a second lookup by id. SOP titles are sanitized like bodies,"
-        " and SOP, asset and incident identifiers are validated against strict formats.",
+        " and SOP, asset and incident identifiers are validated against strict formats, again when"
+        " the world is built and when they are rendered.",
         "- Request-bound idempotency: keys are scoped to the club that owns the asset and bound to"
         " a fingerprint of the request. A reused key with a different request is refused, and a"
-        " claim whose write may have happened is never released for retry.",
+        " claim whose write may have happened is never released for retry. Such a request is"
+        " answered as write status unknown, for an operator to reconcile.",
         "- Bounded telemetry: the trace ledger accepts only fixed names, id and hash formats and"
         " finite, bounded numbers, and is foreign-key enforced, so a span or outcome cannot name"
         " an unknown run. Format and range checks do not prove a value carries no encoded data.",

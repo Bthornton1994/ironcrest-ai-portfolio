@@ -7,6 +7,7 @@ constructed by accident.
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -38,10 +39,39 @@ CLUB_IDS: tuple[ClubId, ...] = ("downtown", "westside", "harbor")
 # Identifiers are rendered into answers, tool results and traces without sanitizing, so each one
 # must match its own narrow shape. A generic slug would admit a phone number ("555-123-4567").
 _SOP_FAMILY = r"SOP-[A-Z]{2,24}(?:-[A-Z]{2,24}){0,2}"
-AssetId = Annotated[str, Field(pattern=r"^(?:DT|WS|HB)-[A-Z_]{1,24}-[0-9]{2}$")]
-IncidentId = Annotated[str, Field(pattern=r"^INC-[0-9]{4}$")]
-SopFamilyId = Annotated[str, Field(pattern=rf"^{_SOP_FAMILY}$")]
-SopDocId = Annotated[str, Field(pattern=rf"^{_SOP_FAMILY}-v[0-9]{{1,3}}$")]
+_ASSET_ID = r"^(?:DT|WS|HB)-[A-Z_]{1,24}-[0-9]{2}$"
+_INCIDENT_ID = r"^INC-[0-9]{4}$"
+_SOP_FAMILY_ID = rf"^{_SOP_FAMILY}$"
+_SOP_DOC_ID = rf"^{_SOP_FAMILY}-v[0-9]{{1,3}}$"
+AssetId = Annotated[str, Field(pattern=_ASSET_ID)]
+IncidentId = Annotated[str, Field(pattern=_INCIDENT_ID)]
+SopFamilyId = Annotated[str, Field(pattern=_SOP_FAMILY_ID)]
+SopDocId = Annotated[str, Field(pattern=_SOP_DOC_ID)]
+
+
+# ``model_construct`` and ``model_copy`` skip field validation, so the places that trust or render
+# an identifier check it again with these. The error never repeats the rejected value.
+def _require_id(label: str, pattern: str, value: object) -> str:
+    if type(value) is not str or re.fullmatch(pattern, value) is None:
+        raise ValueError(f"{label} is not in the allowed format")
+    return value
+
+
+def require_asset_id(value: object) -> str:
+    return _require_id("asset_id", _ASSET_ID, value)
+
+
+def require_incident_id(value: object) -> str:
+    return _require_id("incident_id", _INCIDENT_ID, value)
+
+
+def require_sop_family_id(value: object) -> str:
+    return _require_id("SOP family_id", _SOP_FAMILY_ID, value)
+
+
+def require_sop_doc_id(value: object) -> str:
+    return _require_id("SOP doc_id", _SOP_DOC_ID, value)
+
 
 # Upper bounds for telemetry numbers, enforced by ``TraceSpan`` and again by the trace ledger.
 MAX_INPUT_TOKENS = 1_000_000
@@ -146,6 +176,7 @@ ToolErrorCode = Literal[
     "not_found",
     "idempotency_conflict",
     "upstream_unavailable",
+    "write_status_unknown",
 ]
 
 

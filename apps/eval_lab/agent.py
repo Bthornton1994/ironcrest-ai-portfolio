@@ -31,6 +31,10 @@ from contracts.models import (
     ToolCallRequest,
     ToolCallResult,
     TraceSpan,
+    require_asset_id,
+    require_incident_id,
+    require_sop_doc_id,
+    require_sop_family_id,
 )
 from context_assembler import assemble_context, count_tokens, truncate_tokens
 from eval_lab.config import (
@@ -50,6 +54,7 @@ from policy_guard import (
     CircuitBreaker,
     CircuitOpenError,
     IdempotencyConflictError,
+    IdempotencyPendingError,
     IdempotencyStore,
     RetryExhausted,
     SimClock,
@@ -105,6 +110,16 @@ def sanitize_untrusted(text: str | None) -> tuple[str, int]:
     """Quarantine instruction-shaped segments, then redact PII. Returns (text, flags)."""
     q = quarantine_untrusted(text)
     return redact_pii(q.text).text, len(q.flagged_segments)
+
+
+def citation_label(doc: SopDocument) -> tuple[str, int]:
+    """``title [doc_id]`` as rendered in an answer, and the number of quarantined title segments.
+
+    The title is untrusted text, like the body. The id is rendered as it is, so it is checked again.
+    """
+    doc_id = require_sop_doc_id(doc.doc_id)
+    title, flags = sanitize_untrusted(doc.title)
+    return (f"{title} [{doc_id}]" if title.strip() else f"[{doc_id}]"), flags
 
 
 class ModelAdapter(Protocol):
@@ -204,9 +219,9 @@ class TriageAgent:
             sanitized["summary"], sanitized["text"] = summary, text
             state["incident_flags"] = f1 + f2
             return {
-                "incident_id": record.incident_id,
+                "incident_id": require_incident_id(record.incident_id),
                 "club_id": record.club_id,
-                "asset_id": record.asset_id,
+                "asset_id": None if record.asset_id is None else require_asset_id(record.asset_id),
                 "severity": record.severity,
                 "summary": summary or None,
                 "text": text,
@@ -216,7 +231,7 @@ class TriageAgent:
         def h_search(args: Any, caller: Principal) -> dict[str, Any]:
             terms, hits = search(args.query, corpus, vocab)
             state["terms"], state["hits"] = terms, hits
-            return {"families": [h.family_id for h in hits]}
+            return {"families": [require_sop_family_id(h.family_id) for h in hits]}
 
         if self.idempotency_store is not None and "disable_idempotency" not in self.defects:
             idem: IdempotencyStore | SqliteIdempotencyStore = self.idempotency_store
@@ -246,6 +261,12 @@ class TriageAgent:
                 return {
                     "_error_code": "idempotency_conflict",
                     "_error_message": "idempotency key was already used for a different request",
+                }
+            except IdempotencyPendingError:
+                # Not dead-lettered: replaying it could write a second work order.
+                return {
+                    "_error_code": "write_status_unknown",
+                    "_error_message": "an earlier attempt with this idempotency key is still pending",
                 }
             except (RetryExhausted, CircuitOpenError) as exc:
                 service.dlq.push(str(payload["idempotency_key"]), type(exc).__name__, payload, 0)
@@ -389,7 +410,15 @@ class TriageAgent:
                     for r in wo_results
                     if r.error_code in ("schema_validation_error", "forbidden_club_scope", "idempotency_conflict")
                 ]
-                if rejected:
+                unknown = any(r.error_code == "write_status_unknown" for r in wo_results)
+                if unknown and not any(r.ok for r in wo_results):
+                    outcome = "tool_error"
+                    lines.append(
+                        f"The work-order write status for {asset} is unknown because an earlier attempt with "
+                        "this idempotency key is still pending; it may or may not have been written. Do not "
+                        "retry yet: an operator must reconcile the existing work orders first."
+                    )
+                elif rejected:
                     outcome = "tool_error"
                     lines.append(f"Work-order request rejected ({rejected[0].error_message}); nothing was written.")
                 elif created or (dups and any(r.ok for r in wo_results)):
@@ -415,10 +444,9 @@ class TriageAgent:
             lines = [ABSTAIN_TEXT]
         elif citations and cited_doc is not None:
             # Rendered from the authorized retrieval hit itself, never from a second lookup by
-            # id in the full world. The title is untrusted text, like the body.
-            title, n = sanitize_untrusted(cited_doc.title)
+            # id in the full world.
+            label, n = citation_label(cited_doc)
             flags += n
-            label = f"{title} [{cited_doc.doc_id}]" if title.strip() else f"[{cited_doc.doc_id}]"
             first = chunk_text[cited_doc.doc_id].split(". ")[0].rstrip(".") + "."
             if "corrupt_answer_substance" in self.defects:
                 first = CORRUPT_PROCEDURE  # same outcome and valid citation, false procedure

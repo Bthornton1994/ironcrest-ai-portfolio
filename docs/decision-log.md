@@ -87,4 +87,20 @@
 - Idempotency keys belong to the club that owns the asset. A claim is released only by a failure before the write starts. The SQLite store has a schema version and fails closed on any other.
 - Identifiers match narrow formats at construction, and telemetry numbers are finite and bounded in both the contract and the ledger.
 
-**Consequences.** The substance check is lexical: it misses some single-noun substitutions and can mark a faithful paraphrase as ungrounded, so a live model would need a stronger grader calibrated against independent human labels. Scores and kappa are not directly comparable with earlier E1 runs. Pending claims and older idempotency files need manual resolution. Bounded numbers can still encode data.
+**Consequences.** The substance check is lexical: it misses some single-noun substitutions (role swaps are caught since ADR-008) and can mark a faithful paraphrase as ungrounded, so a live model would need a stronger grader calibrated against independent human labels. Scores and kappa are not directly comparable with earlier E1 runs. Pending claims and older idempotency files need manual resolution (ADR-008 covers completed records too). Bounded numbers can still encode data.
+
+## ADR-008 — Unknown is an answer, and checks at the point of use
+
+**Status:** accepted (Slice E1, Pass 5 after review)
+
+**Context.** The Pass 4 review found that the substance check read "every one day" as "every day" with the number ignored, and accepted "club manager" where the SOP says "regional manager". A pending idempotency claim was reported as an upstream outage with "Nothing was written", which could be false. The work-order service read the caller's dict more than once, identifiers were validated only when a model was built normally, and the advice for older idempotency stores covered pending claims but not completed ones.
+
+**Decision.**
+
+- "Zero" and "one" are numbers, and a unit the SOP always counts needs a number. Role phrases must match the SOP's, and the roles in its lead sentence may not be dropped.
+- `IdempotencyPendingError` is not transient. It is raised for a pending claim and for any ordinary error after a write starts. The agent reports `write_status_unknown` with outcome `tool_error` and asks for reconciliation. The request is not dead-lettered, because replaying it could write twice.
+- The work-order service takes one deep copy of the request before reading it.
+- The same identifier patterns are checked again when the world is built and when an ID is rendered.
+- Completed and pending records of an older idempotency store must both be reconciled or migrated before a new store accepts retries. Caller-scoped keys cannot be mapped to owning-club keys without verifying each record's target club.
+
+**Consequences.** Roles are recognized from a fixed list, so an unlisted title added beside the right one can pass, and an SOP role reworded in good faith fails. The check is still lexical and does not understand paraphrase or deeper meaning. An upstream timeout after a write starts no longer counts against the breaker. Context chunks must use SOP document IDs. ID patterns limit shape, not meaning: `SOP-IGNORE-PREVIOUS-INSTRUCTIONS-v1` is well formed, so untrusted records would need opaque IDs or filtering.

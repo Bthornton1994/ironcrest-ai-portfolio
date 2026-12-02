@@ -3,7 +3,10 @@
 A right outcome and a valid citation do not make an answer true. This module compares the
 answer text with the SOP body, sentence by sentence and clause by clause:
 
-- every number (and its unit) must appear in the body;
+- every number (and its unit) must appear in the body, and a unit the body always counts
+  ("60 days") may not appear without a number ("every other day");
+- every role it names ("club manager") must be named the same way in the body, and the roles in
+  the body's lead sentence must not be dropped;
 - every operational word (``tighten``, ``run``, ``weekly``, ``up`` ...) must appear in the body;
 - most other content words must appear too, except generic workplace filler;
 - the words of a clause must come from one clause of the body, not be recombined, and may not
@@ -13,8 +16,8 @@ answer text with the SOP body, sentence by sentence and clause by clause:
 
 It is lexical and fails closed, so it does not understand language: a faithful paraphrase in
 different words can score as ungrounded, and a false claim assembled from one clause's own
-words (for example with subject and object swapped) can pass. So can one substituted noun that is
-not in the word lists below ("regional manager" -> "club manager").
+words (for example with subject and object swapped) can pass. So can one substituted or added noun
+that is not in the word lists below: roles are recognized from a fixed list, not understood.
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ def _stems(words: str) -> frozenset[str]:
 
 
 _STOP = frozenset(
-    "a an the this that these those it its he she they them you your we our us i me my one any all each every some"
+    "a an the this that these those it its he she they them you your we our us i me my any all each every some"
     " is are was were be been being am do does did has have had can could should would will may might must shall"
     " of in on at to from for by with into onto per as and or but then than so if when where which who what how"
     " there here also just only out within about via s t re ll ve always make sure ensure need needed".split()
@@ -78,9 +81,8 @@ _OPERATIONAL = _stems(
 _NUMBER_WORDS = {
     w: str(n)
     for n, w in enumerate(
-        "two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"
         " seventeen eighteen nineteen".split(),
-        start=2,
     )
 } | {
     w: str(10 * n)
@@ -90,6 +92,19 @@ _UNITS = _stems(
     "day days week weeks month months year years hour hours minute minutes second seconds lb lbs kg usd dollars psi"
     " degrees percent turns mm cm inches"
 )
+
+# People and teams a procedure sends someone to. A generic title identifies nobody without the words
+# before it, so those are compared too: a regional manager is not a club manager.
+_TITLES = _stems(
+    "manager lead leader desk officer supervisor director coordinator administrator chief head executive president"
+    " assistant specialist representative dispatch dispatcher compliance department gm"
+)
+_ROLES = _TITLES | _stems(
+    "vendor contractor technician engineer electrician mechanic inspector owner security corporate headquarters hq"
+    " staff staffer employee trainer receptionist janitor paramedic police"
+)
+# Verbs that may stand right before a role without being part of its name ("call vendor").
+_CONTACT = _stems("call contact notify tell alert inform page ask email report escalate involve")
 
 _DOC_ID = re.compile(r"\bSOP-[A-Z]+(?:-[A-Z]+)*-v[0-9]+\b")
 _ASSET_ID = re.compile(r"\b(?:DT|WS|HB)-[A-Z_]+-[0-9]{2}\b")
@@ -135,6 +150,39 @@ def _numbers(tokens: list[str]) -> set[tuple[str, str]]:
     return found
 
 
+def _uncounted_units(tokens: list[str]) -> set[str]:
+    """Units with no number in the two tokens before them."""
+    return {
+        _stem(t)
+        for i, t in enumerate(tokens)
+        if _stem(t) in _UNITS and not any(p in _NUMBER_WORDS or p[0].isdigit() for p in tokens[max(0, i - 2) : i])
+    }
+
+
+Actor = tuple[str, ...]
+
+
+def _actors(sentence: str) -> set[Actor]:
+    """Role phrases of a normalized sentence, stemmed: the role last, after the words that qualify it."""
+    found = set()
+    for part in _CLAUSE.split(sentence):
+        phrase: list[str] = []
+        for token in _TOKEN.findall(part):
+            stem = _stem(token)
+            if not _words([token]) or stem in _CONTACT:
+                phrase = []
+                continue
+            phrase.append(stem)
+            if stem in _ROLES:
+                found.add(tuple(phrase))
+    return found
+
+
+def _names(claims: set[Actor], actor: Actor) -> bool:
+    """Whether ``claims`` contains ``actor``. Only a role that is not a title may lose its qualifier."""
+    return actor in claims or (actor[-1] not in _TITLES and actor[-1:] in claims)
+
+
 def _clauses(sentence: str) -> list[_Clause]:
     """Clauses of a normalized sentence; a fragment ("power down and ...") joins the next."""
     out: list[_Clause] = []
@@ -163,7 +211,10 @@ def grade_claims(text: str, docs: Iterable[SopDocument]) -> TextGrade:
     docs = tuple(docs)
     source: list[_Clause] = []
     numbers: set[tuple[str, str]] = set()
+    uncounted: set[str] = set()
+    actors: set[Actor] = set()
     lead: set[str] = set()
+    lead_actors: set[Actor] = set()
     for doc in docs:
         # Our own citation label is not a claim. Only the document's real title is accepted,
         # so a claim cannot hide inside a made-up one.
@@ -171,16 +222,24 @@ def grade_claims(text: str, docs: Iterable[SopDocument]) -> TextGrade:
             text = text.replace(label, " ")
         body = _normalize(redact_pii(quarantine_untrusted(doc.body).text).text)
         lead |= _words(_TOKEN.findall(body.split(". ")[0]))
+        lead_actors |= _actors(body.split(". ")[0])
         for sentence in _SENTENCE.split(body):
             source += _clauses(sentence)
             numbers |= _numbers(_TOKEN.findall(sentence))
+            uncounted |= _uncounted_units(_TOKEN.findall(sentence))
+            actors |= _actors(sentence)
     vocabulary = frozenset(w for clause in source for w in clause.words)
     values = {value for value, _ in numbers}
 
     problems: set[str] = set()
     covered: set[str] = set()
     supported = 0
-    for sentence in _SENTENCE.split(_normalize(text).strip()):
+    sentences = _SENTENCE.split(_normalize(text).strip())
+    named = {a for sentence in sentences for a in _actors(sentence)}
+    # A bare role is the source's own if it is not a title ("the vendor"), or if the answer also
+    # names it in full ("the regional manager ... the manager").
+    known_actors = actors | {a[-1:] for a in actors if a[-1] not in _TITLES or a in named}
+    for sentence in sentences:
         tokens = _TOKEN.findall(sentence)
         content = _words(tokens) - (_FILLER - vocabulary)
         claimed_numbers = _numbers(tokens)
@@ -190,6 +249,10 @@ def grade_claims(text: str, docs: Iterable[SopDocument]) -> TextGrade:
         for value, unit in claimed_numbers:
             if value not in values or (unit and (value, unit) not in numbers and (value, "") not in numbers):
                 problems.add("number_not_in_source")
+        if _uncounted_units(tokens) & (vocabulary - uncounted):
+            problems.add("number_not_in_source")
+        if _actors(sentence) - known_actors:
+            problems.add("actor_not_in_source")
         unknown = content - vocabulary
         if unknown & _OPERATIONAL:
             problems.add("action_not_in_source")
@@ -213,6 +276,8 @@ def grade_claims(text: str, docs: Iterable[SopDocument]) -> TextGrade:
             supported += 1
             covered |= content & vocabulary
     recall = len(covered & lead) / len(lead) if lead else 0.0
+    if not all(_names(named, actor) for actor in lead_actors):
+        recall = 0.0  # who to call is not an optional detail
     return TextGrade(tuple(sorted(problems)), supported, round(recall, 4))
 
 
@@ -226,6 +291,7 @@ _STATUS_CUE: dict[str, re.Pattern[str]] = {
     ),
     "tool_error": re.compile(
         r"\brejected\b|\bnot found\b|\bnothing was (?:retrieved or )?written\b|\bask (?:your|corporate)\b"
+        r"|\bwrite status\b.*\bunknown\b|\bmay or may not have been written\b|\breconcile\b"
     ),
     "work_order_deferred": re.compile(r"\bunavailable\b|\bqueued\b|\bnothing was written\b"),
 }

@@ -74,8 +74,12 @@ class IdempotencyConflictError(Exception):
     """The key was already used for a different request. Not retryable; nothing is written."""
 
 
-class IdempotencyPendingError(TransientError):
-    """Another caller holds the claim for this key and has not finished yet."""
+class IdempotencyPendingError(Exception):
+    """An attempt with this key started and has not been confirmed, so its write may exist.
+
+    Deliberately not a ``TransientError``: it says nothing about upstream health, so it must not
+    trip a circuit breaker, and retrying cannot resolve it. Someone has to reconcile the claim.
+    """
 
 
 @dataclass(frozen=True)
@@ -211,8 +215,11 @@ class SqliteIdempotencyStore:
                 raise ValueError(
                     f"incompatible idempotency store {self.path!r}: found schema version {version} with columns"
                     f" {list(columns)}, need version {self.SCHEMA_VERSION} with columns {list(self._COLUMNS)}."
-                    " There is no automatic upgrade: resolve its pending claims, archive the file and"
-                    " open a new path."
+                    " There is no automatic upgrade. Before accepting retries on a new store, reconcile or"
+                    " safely migrate both its completed and its pending records: a fresh store discards the"
+                    " completed deduplication history, so a replayed request would write a duplicate. Older"
+                    " caller-scoped keys cannot be mapped to owning-club keys automatically; verify each"
+                    " record's target club first. Keep the old file."
                 )
             self._db.execute("COMMIT")
         except BaseException:

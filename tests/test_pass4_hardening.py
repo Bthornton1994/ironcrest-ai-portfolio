@@ -530,8 +530,10 @@ def test_any_failure_after_the_write_keeps_the_claim_pending(store, error: BaseE
         raise error
 
     service = _service(store, on_after_write=explode)
-    with pytest.raises(type(error)):
+    # An ordinary error is reported as "write not confirmed"; an interrupt is never converted.
+    with pytest.raises(IdempotencyPendingError if isinstance(error, Exception) else type(error)) as caught:
         service.create(dict(DT_WO), principal=DOWNTOWN)
+    assert error in (caught.value, caught.value.__cause__)
     assert len(service.writes) == 1
     for retry in (service, _service(store)):  # same instance, and a healthy one sharing the store
         with pytest.raises(IdempotencyPendingError):

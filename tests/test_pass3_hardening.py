@@ -277,8 +277,9 @@ def test_a_claim_is_kept_when_completion_fails_after_the_write(store, monkeypatc
 
     with monkeypatch.context() as m:
         m.setattr(store, "complete", broken)
-        with pytest.raises(OSError):
+        with pytest.raises(IdempotencyPendingError) as caught:
             service.create(dict(WO), principal=HARBOR)
+        assert isinstance(caught.value.__cause__, OSError)
     with pytest.raises(IdempotencyPendingError):
         service.create(dict(WO), principal=HARBOR)
     assert len(service.writes) == 1, "an uncertain write must not be repeated"
@@ -385,7 +386,7 @@ def test_ledger_fixed_sets_match_the_modules_that_own_them() -> None:
     assert ledger_module.SEEDED_DEFECTS == KNOWN_DEFECTS == set(cli.SEEDED_DEFECTS)
     assert {n for n in ledger_module.SPAN_NAMES if n.startswith("tool.")} == {f"tool.{t}" for t in TOOL_SCHEMAS}
     ctx = assemble_context(
-        system="rule", tool_schemas=["word " * 50], user_input="word " * 50, chunks=[("SOP-A-v1", "word " * 400)],
+        system="rule", tool_schemas=["word " * 50], user_input="word " * 50, chunks=[("SOP-AA-v1", "word " * 400)],
         budget=ContextBudget(total=100, system=20, tool_schemas=20, user_input=10),
     )
     assert ctx.telemetry.truncated_sections and set(ctx.telemetry.truncated_sections) <= ledger_module.CONTEXT_SECTIONS

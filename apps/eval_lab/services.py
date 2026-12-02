@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import threading
@@ -112,7 +113,8 @@ class WorkOrderService:
     ``SqliteIdempotencyStore`` to deduplicate across service instances and restarts.
 
     A claim is released only by a failure before the write starts. Once it starts, any failure
-    leaves the claim pending, because a retry could write twice.
+    leaves the claim pending, because a retry could write twice, and is reported as
+    ``IdempotencyPendingError``: the caller must not conclude that nothing was written.
     """
 
     clock: SimClock
@@ -128,6 +130,9 @@ class WorkOrderService:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def create(self, payload: dict[str, object], *, principal: Principal) -> dict[str, object]:
+        # One private snapshot: the caller may change its dict while this runs, and the request that
+        # was authorized must be the one that is fingerprinted and written.
+        payload = copy.deepcopy(payload)
         # Authorization first: refused before any upstream call or idempotency lookup.
         club_id = str(payload["club_id"])
         require_club_scope(principal, club_id)
@@ -144,10 +149,13 @@ class WorkOrderService:
         except BaseException:
             self.idempotency.release(key, claim.token)
             raise
-        # Outside the try: from here the write may have happened, whatever the exception type,
+        # Outside that try: from here the write may have happened, whatever the exception type,
         # so the claim must never be released.
-        result = self._write(payload)
-        self.idempotency.complete(key, claim.token, result)
+        try:
+            result = self._write(payload)
+            self.idempotency.complete(key, claim.token, result)
+        except Exception as exc:
+            raise IdempotencyPendingError("the write started but was not confirmed") from exc
         return result
 
     def _claim(self, key: str, fingerprint: str) -> IdempotencyClaim:

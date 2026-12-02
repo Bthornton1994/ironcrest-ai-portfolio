@@ -276,19 +276,19 @@ def test_context_never_exceeds_ceiling_and_reports_truncation() -> None:
         system="You are a careful assistant.",
         tool_schemas=["schema " * 10] * 4,
         user_input="word " * 50,
-        chunks=[("A", "alpha " * 20), ("B", "beta " * 40), ("C", "gamma " * 40)],
+        chunks=[("SOP-AA-v1", "alpha " * 20), ("SOP-BB-v1", "beta " * 40), ("SOP-CC-v1", "gamma " * 40)],
         budget=BUDGET,
     )
     t = ctx.telemetry
     assert t.total_tokens <= t.budget_total == 100
     assert set(t.truncated_sections) == {"tool_schemas", "user_input", "retrieved_chunks"}
     assert t.section_tokens["user_input"] == 20
-    assert "C" in t.dropped_chunk_ids and "B" in t.truncated_chunk_ids
-    assert ctx.included_chunk_ids == ("A", "B")
+    assert "SOP-CC-v1" in t.dropped_chunk_ids and "SOP-BB-v1" in t.truncated_chunk_ids
+    assert ctx.included_chunk_ids == ("SOP-AA-v1", "SOP-BB-v1")
 
 
 def test_unused_section_budget_rolls_over_to_chunks() -> None:
-    ctx = assemble_context(system="sys", tool_schemas=[], user_input="hi", chunks=[("A", "x " * 90)], budget=BUDGET)
+    ctx = assemble_context(system="sys", tool_schemas=[], user_input="hi", chunks=[("SOP-AA-v1", "x " * 90)], budget=BUDGET)
     assert ctx.telemetry.section_caps["retrieved_chunks"] == 100 - 1 - 0 - 1
     assert ctx.telemetry.dropped_chunk_ids == ()
 

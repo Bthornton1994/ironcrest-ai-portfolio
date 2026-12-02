@@ -13,7 +13,16 @@ import random
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from contracts.models import Club, EquipmentAsset, MaintenanceIncident, SopDocument
+from contracts.models import (
+    Club,
+    EquipmentAsset,
+    MaintenanceIncident,
+    SopDocument,
+    require_asset_id,
+    require_incident_id,
+    require_sop_doc_id,
+    require_sop_family_id,
+)
 
 SEED = 20261201
 
@@ -295,6 +304,16 @@ class SyntheticWorld:
     )
 
     def __post_init__(self) -> None:
+        # A record made with model_construct or model_copy was never validated.
+        for doc in self.sops:
+            require_sop_doc_id(doc.doc_id)
+            require_sop_family_id(doc.family_id)
+        for asset in self.assets:
+            require_asset_id(asset.asset_id)
+        for incident in self.incidents:
+            require_incident_id(incident.incident_id)
+            if incident.asset_id is not None:
+                require_asset_id(incident.asset_id)
         # These ids drive authorization (document ACL, asset ownership). With a duplicate,
         # whichever record a lookup found first would decide access.
         for label, ids in (
