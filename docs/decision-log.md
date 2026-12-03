@@ -144,3 +144,5 @@
 **Consequences.** A correct deferred answer in other words now fails, so a change to the agent's wording needs a matching change here. The other answers without citations, `abstained` and `tool_error`, still use the looser sentence-level cue: numbers and listed actions fail there, but other words beside a cue are not checked.
 
 **Amendment (Pass 9 after review).** Filler is no longer excused in a deferred answer; only "and" and "but" may be left over. The filler word "note" has the same stem as "not", so "Preserve the original idempotency key for replay—not" passed. Filler such as "logged" could also add a claim.
+
+**Amendment (Slice E2a).** `tool_error` now follows the same rule. Its loose cue let "Write status unknown. Do not reconcile." pass. The grader accepts only the agent's own clauses: the rejection with its known reasons, the incident that was not found, the unknown write status, and the advice that goes with them. An answer that says both that nothing was written and that the write status is unknown fails as well. Only `abstained` still uses the sentence-level cue. The agent's answers, the datasets and the calibration scores are unchanged.

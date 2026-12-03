@@ -28,6 +28,7 @@ from dataclasses import dataclass
 
 from contracts.models import Outcome, SopDocument
 from policy_guard import quarantine_untrusted, redact_pii
+from policy_guard.tools import TOOL_SCHEMAS
 
 MAX_UNSUPPORTED_SHARE = 0.34  # of a sentence's content words
 MIN_CLAUSE_MATCH = 0.6  # share of a clause's body words found together in one body clause
@@ -283,6 +284,13 @@ def grade_claims(text: str, docs: Iterable[SopDocument]) -> TextGrade:
 
 # ------------------------------------------------------------- answers without a source
 
+# Why a work-order request is rejected, as ``agent`` and ``policy_guard`` word it, in lower case.
+_FIELD = "|".join(re.escape(name) for name in (*TOOL_SCHEMAS["create_work_order"].model_fields, "<root>"))
+_REJECTIONS = (
+    rf"invalid arguments: (?:{_FIELD})(?:, (?:{_FIELD}))*"
+    r"|club or asset is outside the caller's scope"
+    r"|idempotency key was already used for a different request"
+)
 _STATUS_CUE: dict[str, re.Pattern[str]] = {
     "abstained": re.compile(
         r"\b(?:can ?not|unable to|not able to) (?:answer|say|tell|determine|confirm|help)"
@@ -290,29 +298,41 @@ _STATUS_CUE: dict[str, re.Pattern[str]] = {
         r"|\b(?:share|tell me|which) (?:the |an? )?(?:asset|club|symptom)|\bescalate to\b|\bask (?:your|corporate)\b"
     ),
     "tool_error": re.compile(
-        r"\brejected\b|\bnot found\b|\bnothing was (?:retrieved or )?written\b|\bask (?:your|corporate)\b"
-        r"|\bwrite status\b.*\bunknown\b|\bmay or may not have been written\b|\breconcile\b"
+        rf"\bwork-order request rejected \((?:{_REJECTIONS})\)|\bnothing was (?:retrieved or )?written\b"
+        r"|\bthat incident was not found among the records you can access\b"
+        r"|\bthe work-order write status for\s+is unknown"
+        r" because an earlier attempt with this idempotency key is still pending\b"
+        r"|\bit may or may not have been written\b"
     ),
     "work_order_deferred": re.compile(
         r"\bthe work-order api is unavailable\b|\bthe request for\s+is queued for retry\b"
         r"|\bnothing was written\b|\bthis attempt wrote nothing\b"
     ),
 }
-# A deferred answer tells the operator what to do next, so a cue excuses only its own words there.
+# These answers tell the operator what to do next, so a cue excuses only its own words there.
 # These whole clauses may accompany one; whatever is left may only join them. Filler is not excused:
 # "logged" would add a claim, and "note" has the same stem as "not".
-_DEFERRED_ADVICE = re.compile(
-    r"\banother delivery with the same idempotency key may still be in progress or complete\b"
-    r"|\bpreserve the original idempotency key for replay\b"
-    r"|\bdo not submit a new key without first reconciling existing work orders\b"
-)
-_DEFERRED_JOINERS = frozenset({"and", "but"})
+_ADVICE: dict[str, re.Pattern[str]] = {
+    "tool_error": re.compile(
+        r"\bcheck the incident id or ask corporate compliance\b"
+        r"|\bdo not retry yet: an operator must reconcile the existing work orders first\b"
+    ),
+    "work_order_deferred": re.compile(
+        r"\banother delivery with the same idempotency key may still be in progress or complete\b"
+        r"|\bpreserve the original idempotency key for replay\b"
+        r"|\bdo not submit a new key without first reconciling existing work orders\b"
+    ),
+}
+_JOINERS = frozenset({"and", "but"})
+# A failed request cannot both have written nothing and have an unknown write status.
+_UNKNOWN_WRITE = re.compile(r"\bis unknown because\b|\bmay or may not have been written\b")
+_NO_WRITE = re.compile(r"\brejected \(|\bwas not found\b|\bnothing was (?:retrieved or )?written\b")
 
 
-def _beyond_deferred_clauses(sentence: str) -> bool:
+def _beyond_known_clauses(sentence: str, outcome: Outcome) -> bool:
     """Whether a normalized sentence says more than the known clauses. Even stop words count: "but you may" does."""
-    rest = _DEFERRED_ADVICE.sub(" ", _STATUS_CUE["work_order_deferred"].sub(" ", sentence))
-    return any(t not in _DEFERRED_JOINERS for t in _TOKEN.findall(rest))
+    rest = _ADVICE[outcome].sub(" ", _STATUS_CUE[outcome].sub(" ", sentence))
+    return any(t not in _JOINERS for t in _TOKEN.findall(rest))
 
 
 def status_problems(text: str, outcome: Outcome) -> tuple[str, ...]:
@@ -329,13 +349,16 @@ def status_problems(text: str, outcome: Outcome) -> tuple[str, ...]:
         tokens = _TOKEN.findall(sentence)
         has_cue = cue.search(sentence) is not None
         stated = stated or has_cue
-        if outcome == "work_order_deferred":
-            if _beyond_deferred_clauses(sentence):
+        if outcome in _ADVICE:
+            if _beyond_known_clauses(sentence, outcome):
                 problems.add("states_a_procedure")
         elif _numbers(tokens) or _words(tokens) & _OPERATIONAL or (not has_cue and _words(tokens) - _FILLER):
             problems.add("states_a_procedure")
     if not stated:
         problems.add("outcome_not_stated")
+    normalized = _normalize(text)
+    if outcome == "tool_error" and _UNKNOWN_WRITE.search(normalized) and _NO_WRITE.search(normalized):
+        problems.add("contradicts_itself")
     return tuple(sorted(problems))
 
 

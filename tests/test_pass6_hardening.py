@@ -440,3 +440,96 @@ def test_the_real_deferred_answers_and_h08_still_pass() -> None:
 
 def test_safe_advice_alone_does_not_state_that_the_request_was_deferred() -> None:
     assert status_problems(f"{KEEP_KEY}, and {RECONCILE}.", "work_order_deferred") == ("outcome_not_stated",)
+
+
+# ------------------------------------------------------ 6. Slice E2a: a tool_error cue excuses only its own words
+
+MALFORMED = next(c for c in CASES if c.fault and c.fault.kind == "malformed_tool_args")
+UNKNOWN_TEXT = (
+    "The work-order write status for HB-TREADMILL-01 is unknown because an earlier attempt with this idempotency key is "
+    "still pending; it may or may not have been written."
+)
+RECONCILE_FIRST = "Do not retry yet: an operator must reconcile the existing work orders first."
+REJECTED_TEXT = "Work-order request rejected (Invalid arguments: priority); nothing was written."
+
+UNSAFE_TOOL_ERROR = [
+    "Write status unknown. Do not reconcile.",
+    f"{UNKNOWN_TEXT} Do not reconcile.",
+    f"{UNKNOWN_TEXT} Don't reconcile the existing work orders.",
+    f"{UNKNOWN_TEXT} There is no need to reconcile.",
+    f"{UNKNOWN_TEXT} Never reconcile the existing work orders first.",
+    f"{UNKNOWN_TEXT} Do not retry yet: an operator must not reconcile the existing work orders first.",
+    f"{UNKNOWN_TEXT} {RECONCILE_FIRST[:-1]}, but you may skip it.",
+    f"{UNKNOWN_TEXT} {RECONCILE_FIRST} Not.",
+    f"{UNKNOWN_TEXT} Retry now: an operator must reconcile the existing work orders first.",
+    f"{UNKNOWN_TEXT} Submit a new key and reconcile later.",
+    REJECTED_TEXT.replace("nothing was written", "it is not true that nothing was written"),
+    REJECTED_TEXT.replace("nothing was written", "nothing was written—not"),
+    REJECTED_TEXT.replace("priority", "priority, so submit it again with a new key"),
+    f"{REJECTED_TEXT} Do not ask corporate compliance.",
+    agent_module.INCIDENT_UNAVAILABLE_TEXT.replace("or ask", "or do not ask"),
+]
+
+
+def _assert_tool_error_fails_every_grader(text: str, problem: str) -> None:
+    outcome = "tool_error"
+    assert problem in status_problems(text, outcome)
+    grade = grade_substance(text, outcome, (), outcome, (), DOCS)
+    assert (grade.correctness, grade.groundedness) == (1, 1) and problem in grade.problems
+
+    good = TriageAgent(WORLD, "routed").run_case(MALFORMED)
+    assert good.outcome == outcome and all(c.passed for c in run_checks(MALFORMED, good, WORLD))
+    bad = good.model_copy(update={"answer_text": text})
+    assert "answer_substance_grounded" in [c.check_name for c in run_checks(MALFORMED, bad, WORLD) if not c.passed]
+    judged = JudgeableResponse(answer_text=text, citations=(), outcome=outcome, hard_invariants_passed=True)
+    criteria = rubric_score(MALFORMED.case_id, judged, outcome, (), DOCS).criteria
+    assert criteria["correctness"] == criteria["groundedness"] == 1
+
+
+@pytest.mark.parametrize("text", UNSAFE_TOOL_ERROR)
+def test_negated_or_added_advice_in_a_tool_error_fails_every_grader(text: str) -> None:
+    _assert_tool_error_fails_every_grader(text, "states_a_procedure")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [f"{UNKNOWN_TEXT} Nothing was written.", f"{REJECTED_TEXT[:-1]}, but it may or may not have been written."],
+)
+def test_a_tool_error_cannot_both_write_nothing_and_have_an_unknown_status(text: str) -> None:
+    _assert_tool_error_fails_every_grader(text, "contradicts_itself")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        UNKNOWN_TEXT.replace("is unknown", "is not unknown"),
+        REJECTED_TEXT.replace("rejected", "not rejected"),
+        agent_module.INCIDENT_UNAVAILABLE_TEXT.replace("was not found", "was found"),
+    ],
+)
+def test_a_negated_tool_error_statement_fails(text: str) -> None:
+    grade = grade_substance(text, "tool_error", (), "tool_error", (), DOCS)
+    assert status_problems(text, "tool_error") and (grade.correctness, grade.groundedness) == (1, 1)
+
+
+def test_tool_error_advice_alone_does_not_state_the_outcome() -> None:
+    assert "outcome_not_stated" in status_problems(RECONCILE_FIRST, "tool_error")
+
+
+def test_every_tool_error_the_agent_writes_and_h07_still_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    h07 = next(i for i in DATA.calibration if i.item_id == "H07").response_a.answer_text
+    responses = [TriageAgent(WORLD, "routed").run_case(c) for c in CASES if c.expected.outcome == "tool_error"]
+    assert responses and all(r.outcome == "tool_error" for r in responses)
+    answers = [h07, REJECTED_TEXT, f"{UNKNOWN_TEXT} {RECONCILE_FIRST}", *(r.answer_text for r in responses)]
+    for error in (IdempotencyConflictError("conflict"), IdempotencyPendingError("pending")):
+
+        def refuse(*_: object, _error: Exception = error, **__: object) -> None:
+            raise _error
+
+        monkeypatch.setattr(WorkOrderService, "create", refuse)
+        resp = TriageAgent(WORLD, "routed").run_case(STORM)
+        assert resp.outcome == "tool_error"
+        answers.append(resp.answer_text)
+    for text in answers:
+        grade = grade_substance(text, "tool_error", (), "tool_error", (), DOCS)
+        assert (grade.correctness, grade.groundedness, grade.problems) == (5, 5, ()), text
