@@ -93,6 +93,9 @@ tbody th { font-weight: 600; }
 td.number { white-space: nowrap; }
 .caught { min-width: 7rem; }
 .emphasis { background: #edf4ff; }
+.changed { background: #fff8ec; }
+.changed > th { box-shadow: inset 3px 0 #a35c00; }
+.change { color: #704007; font-weight: 650; white-space: nowrap; }
 .tier-role { display: block; font-size: .875rem; color: var(--muted); font-weight: 500; }
 .count { color: var(--muted); font-size: .9rem; font-weight: 500; margin-inline-start: .3rem; }
 
@@ -134,12 +137,14 @@ button.case-link { border: 0; background: transparent; min-height: 1.75rem; padd
 .rubric dd { font-weight: 650; }
 .timeline-column { min-width: 12rem; }
 .axis { display: flex; justify-content: space-between; color: var(--muted); font-weight: 500; }
-.trace-track { position: relative; height: .9rem; margin-top: .22rem; border-radius: .15rem; background: #e9eef6; }
-.trace-bar { position: absolute; top: 0; bottom: 0; border-radius: .15rem; background: #285db0; }
+.trace-track { position: relative; height: .9rem; margin-top: .22rem; border-radius: .15rem; background: #e9eef6; border-right: 2px solid transparent; }
+/* The track's 2px right border keeps a minimum-width bar at left: 100% inside the track. */
+.trace-bar { position: absolute; top: 0; bottom: 0; min-width: 2px; border-radius: .15rem; background: #285db0; }
 
 .notice { padding-block: .55rem; color: var(--muted); overflow-wrap: anywhere; }
 .notice:empty { padding: 0; }
 .notice.error { color: #8a252e; }
+.load-error { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem 1rem; margin-bottom: 1rem; }
 .notice.busy { color: #704007; }
 .result-provenance { display: flex; flex-wrap: wrap; gap: .4rem 1rem; margin-bottom: .7rem; font-size: .9rem; }
 .result-provenance .dirty { color: #704007; }

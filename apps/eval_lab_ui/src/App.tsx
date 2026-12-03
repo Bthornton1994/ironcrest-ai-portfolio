@@ -22,6 +22,13 @@ export function App() {
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([])
   const baselineData = baseline.state === 'ready' ? baseline.data : undefined
   const provenance = baselineData?.provenance ?? (health.state === 'ready' ? health.data.provenance : null)
+  const baselineQuery = {
+    ...baseline,
+    retry: () => {
+      baseline.retry()
+      if (health.state === 'error') health.retry()
+    },
+  }
   const loadingProvenance = baseline.state === 'loading' || health.state === 'loading'
 
   function activate(index: number) {
@@ -44,11 +51,11 @@ export function App() {
   }
 
   const panels = [
-    <GatesView baseline={baseline} />,
-    <RouterView baseline={baseline} />,
-    <JudgeView baseline={baseline} />,
+    <GatesView baseline={baselineQuery} />,
+    <RouterView baseline={baselineQuery} />,
+    <JudgeView baseline={baselineQuery} />,
     casesOpened && <CasesView baseline={baselineData} />,
-    <SimulationView />,
+    <SimulationView baseline={baselineData} />,
   ]
 
   return (
@@ -60,7 +67,12 @@ export function App() {
           {provenance
             ? <InlineProvenance provenance={provenance} />
             : <span className="muted">{loadingProvenance ? 'Loading provenance…' : 'Provenance unavailable'}</span>}
-          <span className="overall"><span className="muted">Overall gate</span> <Status value={baselineData?.overall_gate ?? 'not-run'} /></span>
+          <span className="overall">
+            <span className="muted">Baseline gate</span>{' '}
+            {baselineData
+              ? <Status value={baselineData.overall_gate} />
+              : <span className="muted">{baseline.state === 'loading' ? 'Loading…' : 'Unavailable'}</span>}
+          </span>
         </div>
       </header>
       <main>

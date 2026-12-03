@@ -19,6 +19,25 @@ describe('API client', () => {
     await expect(api.health(signal)).rejects.toMatchObject({ status: 200, code: 'invalid_response' })
   })
 
+  it.each([
+    ['empty', () => new Response(null, { status: 500 })],
+    ['plain-text', () => new Response('proxy error', { status: 500 })],
+    ['non-envelope JSON', () => new Response('{}', { status: 500 })],
+  ])('reports a stopped API when the proxy answers with an %s HTTP 500', async (_, respond) => {
+    mockApi(respond)
+    await expect(api.baseline(signal)).rejects.toMatchObject({
+      name: 'ApiError', status: 500, code: 'offline', message: 'Cannot reach the local Eval Lab API.',
+    })
+  })
+
+  it.each([
+    [500, 'internal_error', 'Evaluation crashed.'],
+    [503, 'storage_quota_exceeded', 'The maximum number of stored runs has been reached.'],
+  ])('keeps a genuine HTTP %i %s envelope', async (status, code, message) => {
+    mockApi(() => envelope(code, message, status))
+    await expect(api.run(null, signal)).rejects.toMatchObject({ name: 'ApiError', status, code, message })
+  })
+
   it('encodes case IDs, run IDs, and span filter parameters', async () => {
     const fetchMock = mockApi(() => envelope('not_found', 'Missing.', 404))
     await expect(api.caseDetail('N/01?', 'mid', signal)).rejects.toMatchObject({ status: 404 })
