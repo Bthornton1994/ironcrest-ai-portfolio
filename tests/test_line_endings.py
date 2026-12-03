@@ -22,7 +22,7 @@ def repo_files() -> list[str]:
 
 def has_forbidden_cr(name: str, data: bytes) -> bool:
     """The PNG signature itself contains a CR, so a `.png` file that starts with it is exempt."""
-    if name.endswith(".png") and data.startswith(PNG_SIGNATURE):
+    if Path(name).suffix.lower() == ".png" and data.startswith(PNG_SIGNATURE):
         return False
     return b"\r" in data
 
@@ -43,6 +43,7 @@ def test_zero_cr_bytes() -> None:
         ("docs/shot.png", PNG_SIGNATURE + b"\r\n", False),
         ("docs/shot.png", b"text\r\n", True),
         ("docs/shot.png", PNG_SIGNATURE[:-1] + b"\r", True),
+        ("docs/shot.PNG", PNG_SIGNATURE, False),
         ("docs/shot.png", b"x" + PNG_SIGNATURE, True),
         ("docs/notes.md", PNG_SIGNATURE, True),
         ("docs/shot.png.txt", PNG_SIGNATURE, True),
@@ -53,6 +54,16 @@ def test_zero_cr_bytes() -> None:
 )
 def test_only_real_png_files_may_contain_cr(name: str, data: bytes, forbidden: bool) -> None:
     assert has_forbidden_cr(name, data) is forbidden
+
+
+def test_tracked_png_files_have_png_signature() -> None:
+    pngs = {f for f in repo_files() if Path(f).suffix.lower() == ".png"}
+    assert {
+        "docs/screenshots/eval-lab-case-trace.png",
+        "docs/screenshots/eval-lab-defect-sim.png",
+        "docs/screenshots/eval-lab-gates-proofs.png",
+    } <= pngs
+    assert [f for f in sorted(pngs) if not (ROOT / f).read_bytes().startswith(PNG_SIGNATURE)] == []
 
 
 def test_gitattributes_forces_lf_and_keeps_png_binary() -> None:
