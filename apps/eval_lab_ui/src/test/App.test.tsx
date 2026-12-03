@@ -20,6 +20,19 @@ function deferredResponse() {
   return { promise, resolve }
 }
 
+const proxyDown = () => new Response(null, { status: 500 })
+
+async function expectAccessible(container: Element, state: string) {
+  const results = await axe.run(container, {
+    runOnly: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'],
+    rules: {
+      'color-contrast': { enabled: false },
+      'label-content-name-mismatch': { enabled: false },
+    },
+  })
+  expect(results.violations, state).toEqual([])
+}
+
 describe('Eval Lab views', () => {
   it('shows provenance, all five gates, the control, and every seeded defect', async () => {
     const fetchMock = mockApi()
@@ -120,7 +133,7 @@ describe('Eval Lab views', () => {
     await user.click(screen.getByRole('button', { name: 'Next' }))
     expect(await screen.findByText('51–51 of 51')).toBeVisible()
     await user.selectOptions(screen.getByLabelText('Passed'), 'true')
-    expect(await screen.findByText('No matching cases.')).toBeVisible()
+    expect(await screen.findByText('0 matching cases.')).toBeVisible()
 
     const searches = fetchMock.mock.calls
       .map(([path]) => new URL(path, 'http://localhost'))
@@ -231,7 +244,7 @@ describe('Eval Lab views', () => {
     deferred.resolve(json(simulation))
     await user.click(tab('Defect Simulation'))
     const gates = await screen.findByRole('table', { name: 'Simulation gates' })
-    expect(within(gates).getByRole('row', { name: /Hard invariants fail Seeded defect caught/ })).toBeVisible()
+    expect(within(gates).getByRole('row', { name: /Hard invariants pass fail Changed Seeded defect caught/ })).toBeVisible()
     expect(screen.getByText('simulation-01')).toBeVisible()
     expect(screen.getByText('dirty')).toBeVisible()
     await user.click(screen.getByText('Run provenance'))
@@ -338,15 +351,219 @@ describe('Eval Lab views', () => {
         await user.click(screen.getByRole('button', { name: 'Run evaluation' }))
         await screen.findByRole('table', { name: 'Simulation gates' })
       }
-      const results = await axe.run(container, {
-        runOnly: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'],
-        rules: {
-          'color-contrast': { enabled: false },
-          'label-content-name-mismatch': { enabled: false },
-        },
-      })
-      expect(results.violations, name).toEqual([])
+      await expectAccessible(container, name)
     }
     expect(screen.getByRole('status')).toHaveTextContent('Overall gate fail')
+    await user.click(screen.getByText('Run provenance'))
+    expect(screen.getByText(provenance.config_hash)).toBeVisible()
+    await expectAccessible(container, 'opened provenance')
   }, 15_000)
+
+  it('passes automated WCAG checks while loading, after failed loads, and with no matching cases', async () => {
+    let respond: () => Response | Promise<Response> = () => new Promise<Response>(() => {})
+    mockApi(() => respond())
+    const user = userEvent.setup()
+    const loading = render(<App />)
+    expect(screen.getByText('Loading gates…')).toBeVisible()
+    await expectAccessible(loading.container, 'loading gates')
+    await user.click(tab('Cases & Traces'))
+    expect(screen.getByRole('status')).toHaveTextContent('Loading cases.')
+    await expectAccessible(loading.container, 'loading cases')
+    loading.unmount()
+
+    respond = proxyDown
+    const failed = render(<App />)
+    await screen.findByRole('button', { name: 'Retry gates' })
+    await screen.findByRole('button', { name: 'Retry gate proof' })
+    await expectAccessible(failed.container, 'failed gates')
+    await user.click(tab('Cases & Traces'))
+    await screen.findByRole('button', { name: 'Retry cases' })
+    await expectAccessible(failed.container, 'failed cases')
+    failed.unmount()
+
+    mockApi((url) => url.pathname === '/api/v1/cases' ? json(cases([])) : undefined)
+    const empty = render(<App />)
+    await user.click(tab('Cases & Traces'))
+    await screen.findByText('0 matching cases.')
+    await expectAccessible(empty.container, 'no matching cases')
+  }, 15_000)
+
+  it('shows loading, unavailable, then the API verdict for the baseline gate', async () => {
+    const deferred = deferredResponse()
+    let recovered = false
+    mockApi((url) => {
+      if (recovered) return
+      if (url.pathname === '/api/v1/baseline') return deferred.promise
+      if (url.pathname === '/api/v1/health') return proxyDown()
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    const header = screen.getByRole('banner')
+    expect(header).toHaveTextContent('Baseline gate Loading…')
+    await act(async () => { deferred.resolve(proxyDown()) })
+    expect(header).toHaveTextContent('Baseline gate Unavailable')
+    expect(header).toHaveTextContent('Provenance unavailable')
+    expect(header).not.toHaveTextContent('Not run')
+    recovered = true
+    await user.click(screen.getByRole('button', { name: 'Retry gates' }))
+    expect(await within(header).findByText('pass')).toBeVisible()
+    expect(header).toHaveTextContent('Baseline gate pass')
+  })
+
+  it('reloads failed health provenance when the baseline is retried', async () => {
+    let healthy = false
+    mockApi((url) => {
+      if (url.pathname === '/api/v1/baseline') return envelope('not_ready', 'Baseline artifacts are unavailable.', 503)
+      if (url.pathname === '/api/v1/health' && !healthy) return proxyDown()
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    const header = screen.getByRole('banner')
+    const retry = await screen.findByRole('button', { name: 'Retry gates' })
+    expect(await within(header).findByText('Provenance unavailable')).toBeVisible()
+    healthy = true
+    await user.click(retry)
+    expect(await within(header).findByText('12345678')).toBeVisible()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Baseline artifacts are unavailable.')
+    expect(header).toHaveTextContent('Baseline gate Unavailable')
+  })
+
+  it('retries a failed load by keyboard without losing the tab, filters, or focus position', async () => {
+    let down = true
+    const fetchMock = mockApi((url) => {
+      if (url.pathname !== '/api/v1/cases') return
+      return down ? proxyDown() : json(cases([secondCase]))
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(tab('Cases & Traces'))
+    await user.selectOptions(screen.getByLabelText('Tier'), 'mid')
+    const retry = await screen.findByRole('button', { name: 'Retry cases' })
+    expect(retry).toHaveTextContent('Retry')
+    expect(screen.getByRole('alert')).toHaveTextContent('Cannot reach the local Eval Lab API.')
+    expect(screen.getByRole('status')).toBeEmptyDOMElement()
+
+    retry.focus()
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('tabpanel', { name: 'Cases & Traces' })).toHaveFocus()
+    expect(await screen.findByRole('button', { name: 'Retry cases' })).toBeVisible()
+
+    down = false
+    await user.click(screen.getByRole('button', { name: 'Retry cases' }))
+    expect(await screen.findByRole('button', { name: 'R02 · mid' })).toBeVisible()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(tab('Cases & Traces')).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByLabelText('Tier')).toHaveValue('mid')
+    expect(fetchMock.mock.calls.filter(([path]) => path.includes('/cases?') && path.includes('tier=mid'))).toHaveLength(3)
+  })
+
+  it('keeps the selected case open when its failed trace is retried', async () => {
+    let down = true
+    mockApi((url) => url.pathname.endsWith('/spans') && down ? proxyDown() : undefined)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(tab('Cases & Traces'))
+    await user.click(await screen.findByRole('button', { name: 'N01 · routed' }))
+    const retry = await screen.findByRole('button', { name: 'Retry trace spans' })
+    down = false
+    await user.click(retry)
+    expect(screen.getByRole('region', { name: 'Trace spans' })).toHaveFocus()
+    expect(await screen.findByRole('table', { name: 'Trace waterfall' })).toBeVisible()
+    expect(screen.getByRole('heading', { name: 'Case N01 · routed' })).toBeVisible()
+  })
+
+  it('announces case counts through one persistent status element', async () => {
+    const deferred = deferredResponse()
+    mockApi((url) => {
+      if (url.pathname !== '/api/v1/cases') return
+      const offset = Number(url.searchParams.get('offset'))
+      switch (url.searchParams.get('tier')) {
+        case 'routed': return deferred.promise
+        case 'mid': return json(cases([secondCase]))
+        case 'cheap': return json(cases([]))
+        default: return json(cases([caseItem], { total: 1192, offset }))
+      }
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(tab('Cases & Traces'))
+    const status = screen.getByRole('status')
+    expect(status).toHaveTextContent('Loading cases.')
+    const expectStatus = async (text: string) => {
+      expect(await screen.findByText(text)).toBe(status)
+      expect(screen.getAllByRole('status')).toEqual([status])
+    }
+    deferred.resolve(json(cases([caseItem], { total: 48 })))
+    await expectStatus('48 cases')
+    expect(screen.queryByRole('navigation', { name: 'Cases pagination' })).not.toBeInTheDocument()
+    await user.selectOptions(screen.getByLabelText('Tier'), 'mid')
+    await expectStatus('1 case')
+    await user.selectOptions(screen.getByLabelText('Tier'), 'cheap')
+    await expectStatus('0 matching cases.')
+    expect(screen.queryByRole('table', { name: 'Cases' })).not.toBeInTheDocument()
+    await user.selectOptions(screen.getByLabelText('Tier'), '')
+    await expectStatus('1–50 of 1,192 cases')
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    await expectStatus('51–100 of 1,192 cases')
+  })
+
+  it('renders a bar for 0 ms spans, including one at the end of the trace', async () => {
+    mockApi((url) => url.pathname.endsWith('/spans') ? json({
+      ...trace,
+      spans: [
+        { ...trace.spans[1], total_latency_ms: 0 },
+        { ...trace.spans[1], span_id: 'span-end', name: 'finish', start_ms: 200, total_latency_ms: 0 },
+      ],
+    }) : undefined)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(tab('Cases & Traces'))
+    await user.click(await screen.findByRole('button', { name: 'N01 · routed' }))
+    const rows = within(await screen.findByRole('table', { name: 'Trace waterfall' })).getAllByRole('row')
+    expect(rows[1].querySelector('.trace-track > .trace-bar')).toHaveStyle({ left: '0%', width: '0%' })
+    expect(rows[2].querySelector('.trace-track > .trace-bar')).toHaveStyle({ left: '100%', width: '0%' })
+  })
+
+  it('compares simulated gates with the baseline and marks only the changed gate', async () => {
+    mockApi((url) => url.pathname === '/api/v1/eval/run' ? json(simulation) : undefined)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(tab('Defect Simulation'))
+    await user.click(screen.getByRole('button', { name: 'Run evaluation' }))
+    const gates = await screen.findByRole('table', { name: 'Simulation gates' })
+    expect(within(gates).getAllByRole('columnheader').map((header) => header.textContent))
+      .toEqual(['Gate', 'Baseline', 'Simulated', 'Detail'])
+    const changed = within(gates).getByRole('row', { name: 'Hard invariants pass fail Changed Seeded defect caught.' })
+    expect(changed).toHaveClass('changed')
+    expect(within(gates).getAllByText('Changed')).toHaveLength(1)
+    expect(within(gates).getByRole('row', { name: 'Provenance pass pass Within threshold.' })).not.toHaveClass('changed')
+    expect(screen.getByRole('banner')).toHaveTextContent('Baseline gate pass')
+  })
+
+  it('shows simulated gates without claiming a change when the baseline is unavailable', async () => {
+    mockApi((url) => {
+      if (url.pathname === '/api/v1/baseline') return proxyDown()
+      if (url.pathname === '/api/v1/eval/run') return json(simulation)
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(tab('Defect Simulation'))
+    await user.click(screen.getByRole('button', { name: 'Run evaluation' }))
+    const gates = await screen.findByRole('table', { name: 'Simulation gates' })
+    expect(within(gates).getByRole('row', { name: 'Hard invariants — fail Seeded defect caught.' })).toBeVisible()
+    expect(within(gates).queryByText('Changed')).not.toBeInTheDocument()
+  })
+
+  it('shows the storage quota message and leaves the simulation ready to run again', async () => {
+    const message = 'The maximum number of stored API evaluation runs has been reached.'
+    mockApi((url) => url.pathname === '/api/v1/eval/run' ? envelope('storage_quota_exceeded', message, 503) : undefined)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(tab('Defect Simulation'))
+    await user.click(screen.getByRole('button', { name: 'Run evaluation' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(message)
+    expect(screen.queryByRole('button', { name: /Retry/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('table', { name: 'Simulation gates' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run evaluation' })).toHaveAttribute('aria-disabled', 'false')
+  })
 })

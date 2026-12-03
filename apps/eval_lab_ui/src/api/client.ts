@@ -38,6 +38,10 @@ async function request<T>(path: string, signal: AbortSignal, init?: RequestInit)
   if (isErrorEnvelope(body)) {
     throw new ApiError(body.error.message, response.status, body.error.code)
   }
+  // Vite's proxy answers a refused connection with an empty 500; the API itself always sends an envelope.
+  if (response.status === 500) {
+    throw new ApiError('Cannot reach the local Eval Lab API.', 500, 'offline')
+  }
   if (!response.ok) {
     throw new ApiError(
       statusMessages[response.status] ?? `Request failed (HTTP ${response.status}).`,

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError } from './api/client'
-import { SEEDED_DEFECTS, type EvalResult, type SeededDefect } from './api/types'
+import { SEEDED_DEFECTS, type Baseline, type EvalResult, type SeededDefect } from './api/types'
 import { ErrorStatus, InlineProvenance, Status, Table, gateName } from './ui'
 
 type Simulation =
@@ -8,7 +8,7 @@ type Simulation =
   | { state: 'done'; result: EvalResult }
   | { state: 'error'; error: unknown }
 
-export function SimulationView() {
+export function SimulationView({ baseline }: { baseline: Baseline | undefined }) {
   const [defect, setDefect] = useState<SeededDefect | ''>('')
   const [simulation, setSimulation] = useState<Simulation>({ state: 'idle' })
   const inFlight = useRef<AbortController | null>(null)
@@ -56,12 +56,12 @@ export function SimulationView() {
         {simulation.state === 'done' && <>Overall gate <Status value={simulation.result.overall_gate} /></>}
       </p>
       {simulation.state === 'error' && !conflict && <ErrorStatus error={error} />}
-      {simulation.state === 'done' && <SimulationResult result={simulation.result} />}
+      {simulation.state === 'done' && <SimulationResult result={simulation.result} baseline={baseline} />}
     </>
   )
 }
 
-function SimulationResult({ result }: { result: EvalResult }) {
+function SimulationResult({ result, baseline }: { result: EvalResult; baseline: Baseline | undefined }) {
   const provenance = result.provenance
   return (
     <section className="simulation-result" aria-labelledby="simulation-result-heading">
@@ -73,13 +73,22 @@ function SimulationResult({ result }: { result: EvalResult }) {
         <InlineProvenance provenance={provenance} />
       </div>
       <Table label="Simulation gates">
-        <thead><tr><th scope="col">Gate</th><th scope="col">Status</th><th scope="col">Detail</th></tr></thead>
+        <thead>
+          <tr><th scope="col">Gate</th><th scope="col">Baseline</th><th scope="col">Simulated</th><th scope="col">Detail</th></tr>
+        </thead>
         <tbody>
-          {result.gates.map((gate) => (
-            <tr key={gate.gate}>
-              <th scope="row">{gateName(gate.gate)}</th><td><Status value={gate.status} /></td><td>{gate.detail}</td>
-            </tr>
-          ))}
+          {result.gates.map((gate) => {
+            const before = baseline?.gates.find((item) => item.gate === gate.gate)?.status
+            const changed = before !== undefined && before !== gate.status
+            return (
+              <tr key={gate.gate} className={changed ? 'changed' : undefined}>
+                <th scope="row">{gateName(gate.gate)}</th>
+                <td>{before ? <Status value={before} /> : '—'}</td>
+                <td><Status value={gate.status} />{changed && <> <span className="change">Changed</span></>}</td>
+                <td>{gate.detail}</td>
+              </tr>
+            )
+          })}
         </tbody>
       </Table>
       <details>

@@ -64,8 +64,19 @@ export function GateStrip({ gates }: { gates: Gate[] }) {
   )
 }
 
-export function ErrorStatus({ error }: { error: unknown }) {
-  return <p className="notice error" role="alert">{error instanceof ApiError ? error.message : 'Request failed.'}</p>
+export function ErrorStatus({ error, label, onRetry }: { error: unknown; label?: string; onRetry?: () => void }) {
+  const message = <p className="notice error" role="alert">{error instanceof ApiError ? error.message : 'Request failed.'}</p>
+  if (!onRetry) return message
+  return (
+    <div className="load-error">
+      {message}
+      <button type="button" aria-label={label && `Retry ${label}`} onClick={(event) => {
+        // The button unmounts while reloading, so keep keyboard focus in the enclosing section.
+        event.currentTarget.closest('section')?.focus()
+        onRetry()
+      }}>Retry</button>
+    </div>
+  )
 }
 
 export function QueryContent<T>({ query, label, children }: {
@@ -73,7 +84,7 @@ export function QueryContent<T>({ query, label, children }: {
 }) {
   switch (query.state) {
     case 'loading': return <p className="notice" role="status">Loading {label}…</p>
-    case 'error': return <ErrorStatus error={query.error} />
+    case 'error': return <ErrorStatus error={query.error} label={label} onRetry={query.retry} />
     case 'ready': return children(query.data)
   }
 }
@@ -86,8 +97,11 @@ export function Table({ label, children }: { label: string; children: ReactNode 
   )
 }
 
-export function Pager({ offset, limit, total, label, onChange }: {
-  offset: number; limit: number; total: number; label: string; onChange: (offset: number) => void
+export const pageRange = (offset: number, limit: number, total: number) =>
+  `${integer(Math.min(offset + 1, total))}–${integer(Math.min(offset + limit, total))} of ${integer(total)}`
+
+export function Pager({ offset, limit, total, label, announce = true, onChange }: {
+  offset: number; limit: number; total: number; label: string; announce?: boolean; onChange: (offset: number) => void
 }) {
   if (total <= limit && offset === 0) return null
   return (
@@ -95,7 +109,7 @@ export function Pager({ offset, limit, total, label, onChange }: {
       <button type="button" onClick={() => onChange(Math.max(0, offset - limit))} disabled={offset === 0}>
         Previous
       </button>
-      <span role="status">{integer(Math.min(offset + 1, total))}–{integer(Math.min(offset + limit, total))} of {integer(total)}</span>
+      <span role={announce ? 'status' : undefined}>{pageRange(offset, limit, total)}</span>
       <button type="button" onClick={() => onChange(offset + limit)} disabled={offset + limit >= total}>
         Next
       </button>

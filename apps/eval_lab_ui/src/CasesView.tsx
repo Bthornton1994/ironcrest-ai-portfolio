@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api/client'
 import {
   CATEGORIES, OUTCOMES, TIERS, type Baseline, type CaseDetail, type CaseFilters,
-  type CaseItem, type CaseTier, type Run, type Runs, type RunSpans,
+  type CaseItem, type Cases, type CaseTier, type Run, type Runs, type RunSpans,
 } from './api/types'
-import { Pager, QueryContent, Status, Table, decimal, integer, percent, readable, usd, verdict } from './ui'
+import {
+  ErrorStatus, Pager, QueryContent, Status, Table, decimal, integer, pageRange, percent, readable, usd, verdict,
+} from './ui'
 import { useQuery, type Query } from './useQuery'
 
 const initialFilters: CaseFilters = { tier: 'routed', category: '', outcome: '', passed: '' }
@@ -37,6 +39,19 @@ const tierOptions = options(TIERS)
 const categoryOptions = options(CATEGORIES)
 const outcomeOptions = options(OUTCOMES)
 const passOptions = [{ value: 'true', label: 'Pass' }, { value: 'false', label: 'Fail' }] as const
+
+function casesStatus(cases: Query<Cases>) {
+  switch (cases.state) {
+    case 'loading': return 'Loading cases.'
+    case 'error': return ''
+    case 'ready': {
+      const { items, total, limit, offset } = cases.data
+      if (items.length === 0) return '0 matching cases.'
+      if (total > limit || offset > 0) return `${pageRange(offset, limit, total)} cases`
+      return `${integer(total)} ${total === 1 ? 'case' : 'cases'}`
+    }
+  }
+}
 
 export function CasesView({ baseline }: { baseline: Baseline | undefined }) {
   const [filters, setFilters] = useState(initialFilters)
@@ -71,48 +86,48 @@ export function CasesView({ baseline }: { baseline: Baseline | undefined }) {
         <FilterSelect label="Passed" choices={passOptions} value={filters.passed === '' ? '' : filters.passed ? 'true' : 'false'}
           onChange={(value) => changeFilter('passed', value === '' ? '' : value === 'true')} />
       </fieldset>
-      <QueryContent query={cases} label="cases">
-        {(data) => (
-          <>
-            {data.items.length > 0 ? (
-              <Table label="Cases">
-                <thead>
-                  <tr>
-                    <th scope="col">Case</th><th scope="col">Category</th><th scope="col">Tier</th>
-                    <th scope="col">Served by</th><th scope="col">Outcome</th><th scope="col">Result</th>
-                    <th scope="col">Hard invariants</th><th scope="col" className="number">Rubric</th>
-                    <th scope="col" className="number">Latency (ms)</th><th scope="col" className="number">Cost (USD)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.items.map((item) => {
-                    const active = selected?.case_id === item.case_id && selected.tier === item.tier
-                    return (
-                      <tr key={`${item.case_id}:${item.tier}`} className={active ? 'emphasis' : undefined}>
-                        <th scope="row">
-                          <button type="button" className="case-link" aria-label={`${item.case_id} · ${item.tier}`}
-                            aria-expanded={active} aria-controls={active ? 'case-detail' : undefined}
-                            onClick={(event) => {
-                              trigger.current = event.currentTarget
-                              setSelected(active ? null : item)
-                            }}
-                          ><code>{item.case_id}</code></button>
-                        </th>
-                        <td>{readable(item.category)}</td><td><code>{item.tier}</code></td><td><code>{item.served_by}</code></td>
-                        <td>{readable(item.outcome)}</td>
-                        <td><Status value={verdict(item.passed)} /></td><td><Status value={verdict(item.hard_invariants_passed)} /></td>
-                        <td className="number">{percent(item.rubric_total)}</td>
-                        <td className="number">{decimal(item.total_latency_ms)}</td><td className="number">{usd(item.cost_usd)}</td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </Table>
-            ) : <p className="notice" role="status">No matching cases.</p>}
-            <Pager label="Cases" {...data} onChange={changePage} />
-          </>
-        )}
-      </QueryContent>
+      <p className="notice" role="status">{casesStatus(cases)}</p>
+      {cases.state === 'error' && <ErrorStatus error={cases.error} label="cases" onRetry={cases.retry} />}
+      {cases.state === 'ready' && (
+        <>
+          {cases.data.items.length > 0 && (
+            <Table label="Cases">
+              <thead>
+                <tr>
+                  <th scope="col">Case</th><th scope="col">Category</th><th scope="col">Tier</th>
+                  <th scope="col">Served by</th><th scope="col">Outcome</th><th scope="col">Result</th>
+                  <th scope="col">Hard invariants</th><th scope="col" className="number">Rubric</th>
+                  <th scope="col" className="number">Latency (ms)</th><th scope="col" className="number">Cost (USD)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cases.data.items.map((item) => {
+                  const active = selected?.case_id === item.case_id && selected.tier === item.tier
+                  return (
+                    <tr key={`${item.case_id}:${item.tier}`} className={active ? 'emphasis' : undefined}>
+                      <th scope="row">
+                        <button type="button" className="case-link" aria-label={`${item.case_id} · ${item.tier}`}
+                          aria-expanded={active} aria-controls={active ? 'case-detail' : undefined}
+                          onClick={(event) => {
+                            trigger.current = event.currentTarget
+                            setSelected(active ? null : item)
+                          }}
+                        ><code>{item.case_id}</code></button>
+                      </th>
+                      <td>{readable(item.category)}</td><td><code>{item.tier}</code></td><td><code>{item.served_by}</code></td>
+                      <td>{readable(item.outcome)}</td>
+                      <td><Status value={verdict(item.passed)} /></td><td><Status value={verdict(item.hard_invariants_passed)} /></td>
+                      <td className="number">{percent(item.rubric_total)}</td>
+                      <td className="number">{decimal(item.total_latency_ms)}</td><td className="number">{usd(item.cost_usd)}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </Table>
+          )}
+          <Pager label="Cases" {...cases.data} announce={false} onChange={changePage} />
+        </>
+      )}
       {selected && (
         <CasePanel key={`${selected.case_id}:${selected.tier}`} selected={selected} baseline={baseline} runs={runs}
           onClose={() => {
@@ -159,7 +174,7 @@ function CasePanel({ selected, baseline, runs, onClose }: {
   useEffect(() => { heading.current?.focus() }, [])
 
   return (
-    <section id="case-detail" className="case-detail" aria-labelledby="case-detail-heading">
+    <section id="case-detail" className="case-detail" aria-labelledby="case-detail-heading" tabIndex={-1}>
       <div className="section-heading">
         <h3 id="case-detail-heading" ref={heading} tabIndex={-1}>Case {caseId} · {tier}</h3>
         <button type="button" onClick={onClose}>Close case</button>
@@ -225,7 +240,7 @@ function TraceView({ run, caseId, latency }: { run: Run; caseId: string; latency
   const trace = useQuery(load)
 
   return (
-    <section aria-labelledby="trace-heading">
+    <section aria-labelledby="trace-heading" tabIndex={-1}>
       <h4 id="trace-heading" ref={heading} tabIndex={-1}>Trace spans</h4>
       <QueryContent query={trace} label="trace spans">
         {(data) => (
