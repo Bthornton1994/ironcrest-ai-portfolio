@@ -61,20 +61,65 @@ const statusMessages: Record<number, string> = {
   503: 'Control Center API is unavailable.',
 }
 
+export function scrubSecret(text: string, secret: string | null | undefined): string {
+  if (!secret) return text
+  let cleaned = text.replaceAll(secret, '[REDACTED]')
+  const encoded = encodeURIComponent(secret)
+  if (encoded !== secret) {
+    cleaned = cleaned.replaceAll(encoded, '[REDACTED]')
+  }
+  return cleaned
+}
+
+function extractCredential(headers: HeadersInit | undefined): string | null {
+  if (!headers) return null
+  if (headers instanceof Headers) {
+    return headers.get('X-Operator-Credential')
+  }
+  if (Array.isArray(headers)) {
+    const match = headers.find(([key]) => key.toLowerCase() === 'x-operator-credential')
+    return match ? match[1] : null
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === 'x-operator-credential') return value
+  }
+  return null
+}
+
 async function request<T>(path: string, signal: AbortSignal, init?: RequestInit): Promise<T> {
+  const credential = extractCredential(init?.headers)
   let response: Response
   try {
-    response = await fetch(`/api/v1${path}`, { ...init, signal })
+    response = await fetch(`/api/v1${path}`, { ...init, redirect: 'error', signal })
   } catch (error) {
     if (signal.aborted) throw error
+    if (error instanceof TypeError && /redirect/i.test(error.message)) {
+      throw new ApiClientError(
+        'redirect_blocked',
+        'Redirect responses are blocked by the Control Center client.',
+        null,
+      )
+    }
     throw new ApiClientError('offline', 'Cannot reach the local Control Center API.', null)
+  }
+
+  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+    throw new ApiClientError(
+      'redirect_blocked',
+      'Redirect responses are blocked by the Control Center client.',
+      response.status || null,
+    )
   }
 
   const body: unknown = await response.json().catch(() => null)
   if (signal.aborted) signal.throwIfAborted()
 
   if (isErrorEnvelope(body)) {
-    throw new ApiClientError(body.error.code, body.error.message, response.status)
+    throw new ApiClientError(
+      scrubSecret(body.error.code, credential),
+      scrubSecret(body.error.message, credential),
+      response.status,
+    )
   }
   // Vite's proxy answers a refused connection with an empty 500; the API itself always sends an envelope.
   if (response.status === 500) {

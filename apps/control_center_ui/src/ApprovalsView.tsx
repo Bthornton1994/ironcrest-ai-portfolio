@@ -59,6 +59,18 @@ export function ApprovalsView({
   )
   const query = useQuery(loadApprovals, refreshKey)
 
+  useEffect(() => {
+    if (
+      query.state === 'ready' &&
+      query.data.items.length === 0 &&
+      query.data.total > 0 &&
+      offset >= query.data.total
+    ) {
+      const limit = Math.max(1, query.data.limit || PAGE_LIMIT)
+      setOffset(Math.max(0, Math.floor((query.data.total - 1) / limit) * limit))
+    }
+  }, [query, offset])
+
   function updateFilter<K extends keyof ApprovalFilters>(key: K, value: ApprovalFilters[K]) {
     setFilters((current) => ({ ...current, [key]: value }))
     setOffset(0)
@@ -196,7 +208,7 @@ export function ApprovalsView({
         </label>
       </fieldset>
 
-      {actionError != null && <ErrorStatus error={actionError} />}
+      {actionError != null && <ErrorStatus error={actionError} secret={session?.credential} />}
       <p className="notice" role="status">
         {actionStatus || listSummary}
       </p>
@@ -206,8 +218,7 @@ export function ApprovalsView({
       )}
 
       {query.state === 'ready' && query.data.items.length > 0 && (
-        <>
-          <Table label="Approvals">
+        <Table label="Approvals">
             <thead>
               <tr>
                 <th scope="col">Approval ID</th>
@@ -308,15 +319,17 @@ export function ApprovalsView({
               })}
             </tbody>
           </Table>
-          <Pager
-            offset={query.data.offset}
-            limit={query.data.limit}
-            total={query.data.total}
-            label="Approvals"
-            announce={false}
-            onChange={setOffset}
-          />
-        </>
+      )}
+
+      {query.state === 'ready' && (query.data.total > 0 || offset > 0) && (
+        <Pager
+          offset={query.data.offset}
+          limit={query.data.limit}
+          total={query.data.total}
+          label="Approvals"
+          announce={false}
+          onChange={setOffset}
+        />
       )}
 
       {lastOutcome && <OutcomePanel title="Approval Execution Outcome" outcome={lastOutcome} />}

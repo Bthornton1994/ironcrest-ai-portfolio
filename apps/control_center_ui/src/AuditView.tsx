@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { api } from './api/client'
 import { ALL_TOOLS, AUDIT_EVENTS, CLUBS, type AuditFilters, type ClubId } from './api/types'
 import {
@@ -28,6 +28,18 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
     [filters, offset],
   )
   const query = useQuery(loadAudit, refreshKey)
+
+  useEffect(() => {
+    if (
+      query.state === 'ready' &&
+      query.data.items.length === 0 &&
+      query.data.total > 0 &&
+      offset >= query.data.total
+    ) {
+      const limit = Math.max(1, query.data.limit || PAGE_LIMIT)
+      setOffset(Math.max(0, Math.floor((query.data.total - 1) / limit) * limit))
+    }
+  }, [query, offset])
 
   function updateFilter<K extends keyof AuditFilters>(key: K, value: AuditFilters[K]) {
     setFilters((current) => ({ ...current, [key]: value }))
@@ -103,8 +115,7 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
       )}
 
       {query.state === 'ready' && query.data.items.length > 0 && (
-        <>
-          <Table label="Audit log">
+        <Table label="Audit log">
             <thead>
               <tr>
                 <th scope="col" className="number">
@@ -162,15 +173,17 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
               })}
             </tbody>
           </Table>
-          <Pager
-            offset={query.data.offset}
-            limit={query.data.limit}
-            total={query.data.total}
-            label="Audit"
-            announce={false}
-            onChange={setOffset}
-          />
-        </>
+      )}
+
+      {query.state === 'ready' && (query.data.total > 0 || offset > 0) && (
+        <Pager
+          offset={query.data.offset}
+          limit={query.data.limit}
+          total={query.data.total}
+          label="Audit"
+          announce={false}
+          onChange={setOffset}
+        />
       )}
     </>
   )

@@ -513,4 +513,194 @@ describe('Agent Control Center UI', () => {
     await screen.findByText('0 matching approvals.')
     await expectAccessible(empty.container, 'empty approvals')
   }, 15_000)
+
+  it('preserves full micro-USD precision on sub-cent budget caps when updating with only a reason', async () => {
+    const subCentOverview = {
+      ...overviewFixture,
+      budgets: overviewFixture.budgets.map((item) =>
+        item.scope === 'downtown'
+          ? {
+              ...item,
+              cap_micro_usd: 1_000,
+              spent_micro_usd: 500,
+              remaining_micro_usd: 500,
+              utilization_pct: 50,
+            }
+          : item.scope === 'harbor'
+            ? {
+                ...item,
+                cap_micro_usd: 1,
+                spent_micro_usd: 0,
+                remaining_micro_usd: 1,
+                utilization_pct: 0,
+              }
+            : item,
+      ),
+    }
+    const fetchMock = mockApi((url, init) => {
+      if (url.pathname === '/api/v1/overview') return json(subCentOverview)
+      if (url.pathname === '/api/v1/budgets/downtown' && init?.method === 'POST') {
+        return json({ synthetic: true, budget: subCentOverview.budgets[1] })
+      }
+    })
+    const user = userEvent.setup()
+    render(<App />)
+
+    const budgets = await screen.findByRole('table', { name: 'Budgets' })
+    const downtownRow = within(budgets).getByRole('row', { name: /downtown/ })
+    expect(within(downtownRow).getByText('$0.001')).toBeVisible()
+    expect(within(budgets).getByLabelText('Cap USD for downtown budget')).toHaveValue(0.001)
+    expect(within(budgets).getByLabelText('Cap USD for harbor budget')).toHaveValue(0.000001)
+
+    await activateOperator(user, 'operator:compliance-lead', 'icop_comp_secret')
+    await user.type(screen.getByLabelText('Reason for downtown budget cap'), 'Keep sub-cent cap')
+    await user.click(screen.getByRole('button', { name: 'Update downtown budget cap' }))
+
+    expect(await screen.findByText('Budget cap for downtown updated to $0.001.')).toBeVisible()
+    const budgetCall = fetchMock.mock.calls.find(([path]) => path === '/api/v1/budgets/downtown')
+    expect(JSON.parse(String(budgetCall?.[1]?.body))).toEqual({
+      cap_usd: 0.001,
+      reason: 'Keep sub-cent cap',
+    })
+  })
+
+  it('recovers cleanly to the prior page when approving the lone item on the last approvals page', async () => {
+    let approved = false
+    const pageOneItem = {
+      ...pendingApproval,
+      approval_id: 'apr_00000000000000000000000000000011',
+    }
+    const pageTwoItem = {
+      ...pendingApproval,
+      approval_id: 'apr_00000000000000000000000000000026',
+    }
+    mockApi((url, init) => {
+      if (url.pathname === '/api/v1/approvals') {
+        const offset = Number(url.searchParams.get('offset') ?? '0')
+        if (!approved) {
+          return json(
+            approvalsResponse(offset >= 25 ? [pageTwoItem] : [pageOneItem], {
+              total: 26,
+              limit: 25,
+              offset,
+            }),
+          )
+        }
+        return json(
+          approvalsResponse(offset >= 25 ? [] : [pageOneItem], {
+            total: 25,
+            limit: 25,
+            offset,
+          }),
+        )
+      }
+      if (url.pathname === `/api/v1/approvals/${pageTwoItem.approval_id}/approve` && init?.method === 'POST') {
+        approved = true
+        return json({ synthetic: true, approval: { ...pageTwoItem, status: 'approved' } })
+      }
+    })
+
+    const user = userEvent.setup()
+    render(<App />)
+    await activateOperator(user, 'operator:gm-downtown', 'icop_gm_secret')
+    await user.click(tab('Approvals'))
+
+    const panel = screen.getByRole('tabpanel', { name: 'Approvals' })
+    expect(await within(panel).findByText(pageOneItem.approval_id)).toBeVisible()
+    await user.click(within(panel).getByRole('button', { name: 'Next' }))
+    expect(await within(panel).findByText(pageTwoItem.approval_id)).toBeVisible()
+
+    await user.type(
+      within(panel).getByLabelText(`Decision reason for ${pageTwoItem.approval_id}`),
+      'Last item approved',
+    )
+    await user.click(within(panel).getByRole('button', { name: `Approve ${pageTwoItem.approval_id}` }))
+
+    expect(await within(panel).findByText(pageOneItem.approval_id)).toBeVisible()
+    expect(within(panel).queryByText(pageTwoItem.approval_id)).not.toBeInTheDocument()
+  })
+
+  it('recovers cleanly to the prior page when replaying the lone item on the last executions page', async () => {
+    let replayed = false
+    const pageOneExec = {
+      ...deadLetterExecution,
+      execution_id: 'exe_00000000000000000000000000000011',
+    }
+    const pageTwoExec = {
+      ...deadLetterExecution,
+      execution_id: 'exe_00000000000000000000000000000026',
+    }
+    mockApi((url, init) => {
+      if (url.pathname === '/api/v1/executions') {
+        const offset = Number(url.searchParams.get('offset') ?? '0')
+        if (!replayed) {
+          return json(
+            executionsResponse(offset >= 25 ? [pageTwoExec] : [pageOneExec], {
+              total: 26,
+              limit: 25,
+              offset,
+            }),
+          )
+        }
+        return json(
+          executionsResponse(offset >= 25 ? [] : [pageOneExec], {
+            total: 25,
+            limit: 25,
+            offset,
+          }),
+        )
+      }
+      if (url.pathname === `/api/v1/executions/${pageTwoExec.execution_id}/replay` && init?.method === 'POST') {
+        replayed = true
+        return json({
+          synthetic: true,
+          outcome: executedOutcome,
+          execution: { ...pageTwoExec, status: 'succeeded', result: succeededExecution.result },
+        })
+      }
+    })
+
+    const user = userEvent.setup()
+    render(<App />)
+    await activateOperator(user, 'operator:gm-downtown', 'icop_gm_secret')
+    await user.click(tab('Executions'))
+
+    const panel = screen.getByRole('tabpanel', { name: 'Executions' })
+    expect(await within(panel).findByText(pageOneExec.execution_id)).toBeVisible()
+    await user.click(within(panel).getByRole('button', { name: 'Next' }))
+    expect(await within(panel).findByText(pageTwoExec.execution_id)).toBeVisible()
+
+    await user.type(
+      within(panel).getByLabelText(`Action reason for ${pageTwoExec.execution_id}`),
+      'Replay last page item',
+    )
+    await user.click(within(panel).getByRole('button', { name: `Replay ${pageTwoExec.execution_id}` }))
+
+    expect(await within(panel).findByText(pageOneExec.execution_id)).toBeVisible()
+    expect(within(panel).queryByText(pageTwoExec.execution_id)).not.toBeInTheDocument()
+  })
+
+  it('scrubs active operator credentials from rendered error alerts if echoed by the server', async () => {
+    const leakedSecret = 'icop_echoed_secret_9999'
+    mockApi((url, init) => {
+      if (url.pathname === '/api/v1/kill-switches/downtown' && init?.method === 'POST') {
+        return envelope(
+          'operator_authentication_failed',
+          `Invalid credential: ${leakedSecret}`,
+          401,
+        )
+      }
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('table', { name: 'Kill switches' })
+
+    await activateOperator(user, 'operator:gm-downtown', leakedSecret)
+    await user.type(screen.getByLabelText('Reason for downtown kill switch'), 'Drill')
+    await user.click(screen.getByRole('button', { name: 'Engage downtown kill switch' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Invalid credential: [REDACTED]')
+    expect(alert.textContent).not.toContain(leakedSecret)
+  })
 })

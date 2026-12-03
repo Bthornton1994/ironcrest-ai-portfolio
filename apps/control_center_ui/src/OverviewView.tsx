@@ -25,6 +25,7 @@ import {
   formatPct,
   formatUtc,
   integer,
+  microUsdToInput,
   usdFromMicro,
 } from './ui'
 import type { Query } from './useQuery'
@@ -240,7 +241,7 @@ function KillSwitchesSection({
       <div className="section-heading">
         <h3 id="kill-switches-heading">Kill Switches</h3>
       </div>
-      {errorMsg != null && <ErrorStatus error={errorMsg} />}
+      {errorMsg != null && <ErrorStatus error={errorMsg} secret={session?.credential} />}
       <p className="notice" role="status">
         {statusMsg}
       </p>
@@ -336,7 +337,7 @@ function BudgetsSection({
       setErrorMsg(new Error('Activate a compliance operator session before updating budget caps.'))
       return
     }
-    const rawCap = (caps[item.scope] ?? (item.cap_micro_usd / 1_000_000).toFixed(2)).trim()
+    const rawCap = (caps[item.scope] ?? microUsdToInput(item.cap_micro_usd)).trim()
     const capUsd = Number(rawCap)
     if (rawCap === '' || !Number.isFinite(capUsd) || capUsd < 0) {
       setErrorMsg(new Error(`Enter a valid non-negative USD cap for ${item.scope}.`))
@@ -360,7 +361,7 @@ function BudgetsSection({
         setReasons((prev) => ({ ...prev, [item.scope]: '' }))
         setCaps((prev) => ({
           ...prev,
-          [item.scope]: (response.budget.cap_micro_usd / 1_000_000).toFixed(2),
+          [item.scope]: microUsdToInput(response.budget.cap_micro_usd),
         }))
         setStatusMsg(
           `Budget cap for ${item.scope} updated to ${usdFromMicro(response.budget.cap_micro_usd)}.`,
@@ -380,7 +381,7 @@ function BudgetsSection({
       <div className="section-heading">
         <h3 id="budgets-heading">Budgets</h3>
       </div>
-      {errorMsg != null && <ErrorStatus error={errorMsg} />}
+      {errorMsg != null && <ErrorStatus error={errorMsg} secret={session?.credential} />}
       <p className="notice" role="status">
         {statusMsg}
       </p>
@@ -406,7 +407,7 @@ function BudgetsSection({
             const clamped = Math.max(0, Math.min(100, Math.round(item.utilization_pct)))
             const fillTone = clamped >= 90 ? 'util-danger' : clamped >= 70 ? 'util-warn' : ''
             const isBusy = busyScope === item.scope
-            const defaultCap = (item.cap_micro_usd / 1_000_000).toFixed(2)
+            const defaultCap = microUsdToInput(item.cap_micro_usd)
             return (
               <tr key={item.scope}>
                 <th scope="row">
@@ -435,7 +436,7 @@ function BudgetsSection({
                     <input
                       type="number"
                       min="0"
-                      step="0.01"
+                      step="any"
                       aria-label={`Cap USD for ${item.scope} budget`}
                       value={caps[item.scope] ?? defaultCap}
                       disabled={isBusy}

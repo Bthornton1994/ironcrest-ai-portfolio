@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { ApiClientError } from './api/client'
+import { ApiClientError, scrubSecret } from './api/client'
 import type { OutcomeModel } from './api/types'
 import type { Query } from './useQuery'
 
@@ -8,12 +8,23 @@ const usdFormat = new Intl.NumberFormat('en-US', {
   style: 'currency',
   currency: 'USD',
   minimumFractionDigits: 2,
-  maximumFractionDigits: 4,
+  maximumFractionDigits: 6,
 })
 const pctFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 })
 
 export const integer = (value: number) => integerFormat.format(value)
 export const usdFromMicro = (microUsd: number) => usdFormat.format(microUsd / 1_000_000)
+
+export function microUsdToInput(microUsd: number): string {
+  const negative = microUsd < 0
+  const abs = Math.round(Math.abs(microUsd))
+  const whole = Math.floor(abs / 1_000_000)
+  const frac = String(abs % 1_000_000).padStart(6, '0')
+  const trimmed = frac.replace(/0+$/, '')
+  const decimals = trimmed.length < 2 ? frac.slice(0, 2) : trimmed
+  return `${negative ? '-' : ''}${whole}.${decimals}`
+}
+
 export const formatPct = (pct: number) => `${pctFormat.format(pct)}%`
 export const readable = (value: string) => value.replaceAll('_', ' ')
 export const shortFingerprint = (value: string) => value.slice(0, 12)
@@ -23,10 +34,14 @@ export function formatUtc(ms: number | null): string {
   return `${new Date(ms).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '')} UTC`
 }
 
-export function errorMessage(error: unknown): string {
-  if (error instanceof ApiClientError) return error.message
-  if (error instanceof Error && error.message) return error.message
-  return 'Request failed.'
+export function errorMessage(error: unknown, secret?: string | null): string {
+  const raw =
+    error instanceof ApiClientError
+      ? error.message
+      : error instanceof Error && error.message
+        ? error.message
+        : 'Request failed.'
+  return scrubSecret(raw, secret)
 }
 
 export type BadgeTone = 'ok' | 'warn' | 'danger' | 'neutral'
@@ -86,15 +101,17 @@ export function StatusBadge({
 export function ErrorStatus({
   error,
   label,
+  secret,
   onRetry,
 }: {
   error: unknown
   label?: string
+  secret?: string | null
   onRetry?: () => void
 }) {
   const message = (
     <p className="notice error" role="alert">
-      {errorMessage(error)}
+      {errorMessage(error, secret)}
     </p>
   )
   if (!onRetry) return message
@@ -147,7 +164,11 @@ export function Table({ label, children }: { label: string; children: ReactNode 
 }
 
 export const pageRange = (offset: number, limit: number, total: number) =>
-  `${integer(Math.min(offset + 1, total))}–${integer(Math.min(offset + limit, total))} of ${integer(total)}`
+  total === 0
+    ? '0 of 0'
+    : offset >= total
+      ? `0 shown of ${integer(total)}`
+      : `${integer(offset + 1)}–${integer(Math.min(offset + limit, total))} of ${integer(total)}`
 
 export function Pager({
   offset,

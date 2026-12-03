@@ -115,6 +115,7 @@ describe('Control Center API client', () => {
         'X-Operator-Credential': session.credential,
       },
       body: JSON.stringify({ reason: 'Approved by GM' }),
+      redirect: 'error',
       signal,
     })
 
@@ -137,6 +138,7 @@ describe('Control Center API client', () => {
         'X-Operator-Credential': session.credential,
       },
       body: JSON.stringify({ engaged: true, reason: 'Drill' }),
+      redirect: 'error',
       signal,
     })
 
@@ -149,6 +151,7 @@ describe('Control Center API client', () => {
         'X-Operator-Credential': session.credential,
       },
       body: JSON.stringify({ cap_usd: 12.5, reason: 'Monthly increase' }),
+      redirect: 'error',
       signal,
     })
 
@@ -161,6 +164,7 @@ describe('Control Center API client', () => {
         'X-Operator-Credential': session.credential,
       },
       body: JSON.stringify({ reason: 'Checked ledger' }),
+      redirect: 'error',
       signal,
     })
 
@@ -173,6 +177,7 @@ describe('Control Center API client', () => {
         'X-Operator-Credential': session.credential,
       },
       body: JSON.stringify({ reason: 'Upstream restored' }),
+      redirect: 'error',
       signal,
     })
   })
@@ -193,6 +198,7 @@ describe('Control Center API client', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      redirect: 'error',
       signal,
     })
 
@@ -201,6 +207,7 @@ describe('Control Center API client', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      redirect: 'error',
       signal,
     })
   })
@@ -210,13 +217,13 @@ describe('Control Center API client', () => {
     await api.approvals({ status: 'pending', club_id: '', tool_name: 'create_work_order' }, 25, 25, signal)
     expect(fetchMock).toHaveBeenLastCalledWith(
       '/api/v1/approvals?status=pending&tool_name=create_work_order&limit=25&offset=25',
-      { signal },
+      { redirect: 'error', signal },
     )
 
     await api.executions({ status: 'dead_letter', club_id: 'westside' }, 0, 25, signal)
     expect(fetchMock).toHaveBeenLastCalledWith(
       '/api/v1/executions?status=dead_letter&club_id=westside&limit=25&offset=0',
-      { signal },
+      { redirect: 'error', signal },
     )
 
     await api.audit(
@@ -227,7 +234,58 @@ describe('Control Center API client', () => {
     )
     expect(fetchMock).toHaveBeenLastCalledWith(
       '/api/v1/audit?event=approval_decided&club_id=downtown&limit=25&offset=50',
-      { signal },
+      { redirect: 'error', signal },
     )
+  })
+
+  it('blocks HTTP redirects with redirect: error and fails closed without leaking credentials', async () => {
+    const fetchMock = mockApi(() => Promise.reject(new TypeError('unexpected redirect')))
+    let caught: unknown
+    try {
+      await api.setKillSwitch('downtown', true, 'Drill', session, signal)
+    } catch (error) {
+      caught = error
+    }
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/kill-switches/downtown',
+      expect.objectContaining({ redirect: 'error' }),
+    )
+    expect(caught).toMatchObject({
+      name: 'ApiClientError',
+      code: 'redirect_blocked',
+      status: null,
+    })
+    expect(JSON.stringify(caught)).not.toContain(session.credential)
+    expect(String(caught)).not.toContain(session.credential)
+
+    mockApi(() => new Response(null, { status: 302, headers: { Location: 'https://evil.invalid' } }))
+    await expect(api.setKillSwitch('downtown', true, 'Drill', session, signal)).rejects.toMatchObject({
+      name: 'ApiClientError',
+      code: 'redirect_blocked',
+      status: 302,
+    })
+  })
+
+  it('scrubs active operator credentials echoed in server error envelopes', async () => {
+    mockApi(() =>
+      envelope(
+        'operator_authentication_failed',
+        `Rejected credential ${session.credential} for ${session.operatorId}.`,
+        401,
+      ),
+    )
+
+    let caught: unknown
+    try {
+      await api.approveApproval(pendingApproval.approval_id, 'Checked', session, signal)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(ApiClientError)
+    const err = caught as ApiClientError
+    expect(err.status).toBe(401)
+    expect(err.code).toBe('operator_authentication_failed')
+    expect(err.message).toContain('[REDACTED]')
+    expect(err.message).not.toContain(session.credential)
   })
 })

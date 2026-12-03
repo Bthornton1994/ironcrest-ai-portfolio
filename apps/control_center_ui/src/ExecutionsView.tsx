@@ -56,6 +56,18 @@ export function ExecutionsView({
   )
   const query = useQuery(loadExecutions, refreshKey)
 
+  useEffect(() => {
+    if (
+      query.state === 'ready' &&
+      query.data.items.length === 0 &&
+      query.data.total > 0 &&
+      offset >= query.data.total
+    ) {
+      const limit = Math.max(1, query.data.limit || PAGE_LIMIT)
+      setOffset(Math.max(0, Math.floor((query.data.total - 1) / limit) * limit))
+    }
+  }, [query, offset])
+
   function updateFilter<K extends keyof ExecutionFilters>(key: K, value: ExecutionFilters[K]) {
     setFilters((current) => ({ ...current, [key]: value }))
     setOffset(0)
@@ -148,7 +160,7 @@ export function ExecutionsView({
         </label>
       </fieldset>
 
-      {actionError != null && <ErrorStatus error={actionError} />}
+      {actionError != null && <ErrorStatus error={actionError} secret={session?.credential} />}
       <p className="notice" role="status">
         {actionStatus || listSummary}
       </p>
@@ -158,8 +170,7 @@ export function ExecutionsView({
       )}
 
       {query.state === 'ready' && query.data.items.length > 0 && (
-        <>
-          <Table label="Executions">
+        <Table label="Executions">
             <thead>
               <tr>
                 <th scope="col">Execution ID</th>
@@ -241,15 +252,17 @@ export function ExecutionsView({
               })}
             </tbody>
           </Table>
-          <Pager
-            offset={query.data.offset}
-            limit={query.data.limit}
-            total={query.data.total}
-            label="Executions"
-            announce={false}
-            onChange={setOffset}
-          />
-        </>
+      )}
+
+      {query.state === 'ready' && (query.data.total > 0 || offset > 0) && (
+        <Pager
+          offset={query.data.offset}
+          limit={query.data.limit}
+          total={query.data.total}
+          label="Executions"
+          announce={false}
+          onChange={setOffset}
+        />
       )}
 
       {lastOutcome && <OutcomePanel title="Execution Action Outcome" outcome={lastOutcome} />}
