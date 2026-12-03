@@ -2,17 +2,19 @@
 
 An action that changes something goes through these steps. Each one commits before the next.
 
-1. Admit (control store, one transaction): re-check policy version, binding, expiry, kill switch
-   and budget; consume the approval; reserve the spend; record the execution as ``executing``.
+1. Admit (control store, one transaction): re-check policy version and fingerprint, binding,
+   expiry, kill switch and budget; consume the approval; reserve the spend; record the execution
+   as ``executing`` with its attempt number.
 2. Claim the idempotency key (idempotency store).
-3. Write (back office).
+3. Write (back office). It refuses a second record for the request, and a revoked attempt.
 4. Complete the claim (idempotency store).
 5. Record ``succeeded`` (control store).
 
 A failure before step 3 releases the claim and dead-letters the request. A failure from step 3 on
 keeps the claim, and the outcome is unknown until an operator reconciles it against the back
 office. If the process dies, the execution stays ``executing``. It is reconciled the same way,
-after a grace period.
+after a grace period. Reconciling a request that has no record revokes its attempt, so a writer
+that was only stalled cannot write when it continues.
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, SecretStr, ValidationError
 
 from contracts.models import ClubId, Principal, ToolCallRequest, ToolCallResult
-from control_center.backoffice import BackOffice
+from control_center.backoffice import BackOffice, WriteFenced
 from control_center.identity import (
     AGENT_ID,
     DEFAULT_AGENTS,
@@ -80,8 +82,8 @@ from policy_guard import (
 from synthetic_data import generate_world
 
 APPROVAL_TTL_MS = 15 * 60 * 1000
-# A process that dies mid-write leaves ``executing``. So does one that is still writing, so nobody
-# may reconcile until a write that is merely slow has had this long to finish.
+# A process that dies mid-write leaves ``executing``. So does one that is still writing, so a write
+# that is merely slow gets this long to finish. A slower one is safe too, but its attempt is revoked.
 RECONCILE_GRACE_MS = 60 * 1000
 
 # Simulated cost per call, in millionths of a USD. No money or model call is involved.
@@ -156,6 +158,7 @@ class _Prepared:
             "idempotency_key": self.key,
             "scope_key": self.scope_key,
             "policy_version": self.decision.policy_version,
+            "policy_fingerprint": self.decision.policy_fingerprint,
         }
 
 
@@ -258,8 +261,7 @@ class ControlCenter:
                     if approval is not None:
                         if _fingerprint(approval) != _fingerprint(prepared.columns()):
                             raise ControlRefused("idempotency_conflict")
-                        if approval["policy_version"] != self.gateway.policy_version:
-                            raise ControlRefused("policy_version_mismatch")
+                        self._require_current_policy(approval)
                     elif prepared.decision.effect == "require_approval":
                         tx.require_budget(prepared.target_club, TOOL_COST_MICRO[prepared.tool])
                         approval = {
@@ -296,8 +298,7 @@ class ControlCenter:
                     raise ControlRefused(f"approval_{approval['status']}")
                 if tx.now_ms >= approval["expires_at_ms"]:
                     raise ControlRefused("approval_expired")
-                if approval["policy_version"] != self.gateway.policy_version:
-                    raise ControlRefused("policy_version_mismatch")
+                self._require_current_policy(approval)
                 tx.require_running(prepared.target_club, request.on_behalf_of.club_id)
                 tx.db.execute("UPDATE approvals SET status = 'consumed' WHERE approval_id = ?", (approval_id,))
                 tx.audit("approval_consumed", request.agent_id, "consumed", "single_use", about=approval)
@@ -326,8 +327,8 @@ class ControlCenter:
                     raise ControlRefused(f"approval_{approval['status']}")
                 if tx.now_ms >= approval["expires_at_ms"]:
                     raise ControlRefused("approval_expired")
-                if status == "approved" and approval["policy_version"] != self.gateway.policy_version:
-                    raise ControlRefused("policy_version_mismatch")
+                if status == "approved":
+                    self._require_current_policy(approval)
                 tx.db.execute(
                     "UPDATE approvals SET status = ?, decided_by = ? WHERE approval_id = ?",
                     (status, who.operator_id, approval_id),
@@ -404,8 +405,7 @@ class ControlCenter:
                     raise ControlRefused("write_status_unknown")
                 if execution["status"] != "dead_letter":
                     raise ControlRefused("not_dead_lettered")
-                if execution["policy_version"] != self.gateway.policy_version:
-                    raise ControlRefused("policy_version_mismatch")
+                self._require_current_policy(execution)
                 club, tool = execution["target_club_id"], execution["tool_name"]
                 tx.require_running(club, execution["on_behalf_of_club"])
                 tx.charge(club, tool, TOOL_COST_MICRO[tool], execution_id)
@@ -426,8 +426,8 @@ class ControlCenter:
     ) -> Outcome:
         """Settle an unknown write from what the back office holds. This never writes there itself.
 
-        If the record exists, the execution succeeded. If it does not, the claim is released and the
-        request is dead-lettered, which makes an explicit replay safe.
+        If the record exists, the execution succeeded. If it does not, the attempt is revoked, the
+        claim is released and the request is dead-lettered, which makes an explicit replay safe.
         """
         with self._operator_action("write_reconciled", operator_id, credential, reason, execution_id) as (who, note):
             with self.store.transaction() as tx:
@@ -457,16 +457,15 @@ class ControlCenter:
     def _settle_claim(self, execution: dict[str, Any]) -> dict[str, Any] | None:
         """Complete or release the claim to match the back office. Returns the record, if there is one.
 
-        The claim is settled before the execution is. If this stops halfway, the execution is still
-        unknown, and reconciling it again gives the same answer.
+        Without a record, the attempt is fenced before its claim is released. The claim is settled
+        before the execution is. If this stops halfway, the execution is still unknown, and
+        reconciling it again gives the same answer.
         """
         scope_key, fingerprint = execution["scope_key"], _fingerprint(execution)
         try:
             claim = self.idempotency.peek(scope_key, fingerprint)
-            written = self.backoffice.find(scope_key)
-            if len(written) > 1:
-                raise ControlRefused("duplicate_writes_found")
-            if not written:
+            written = self.backoffice.revoke(scope_key, execution["attempts"])
+            if written is None:
                 if claim is not None and claim.status == "done":
                     raise ControlRefused("records_disagree")
                 if claim is not None:
@@ -475,8 +474,8 @@ class ControlCenter:
             if claim is None:
                 claim = self.idempotency.claim(scope_key, fingerprint)
             if claim.status != "done":
-                self.idempotency.complete(scope_key, claim.token, written[0])
-            return written[0]
+                self.idempotency.complete(scope_key, claim.token, written)
+            return written
         except IdempotencyConflictError:
             raise ControlRefused("idempotency_conflict") from None
         except RuntimeError:  # another operator settled the claim first
@@ -511,6 +510,13 @@ class ControlCenter:
             raise
 
     # ----------------------------------------------------------------- intake
+
+    def _require_current_policy(self, row: dict[str, Any]) -> None:
+        """Refuse an approval or execution that was decided under other rules, whatever their version says."""
+        if row["policy_version"] != self.gateway.policy_version:
+            raise ControlRefused("policy_version_mismatch")
+        if row["policy_fingerprint"] != self.gateway.policy_fingerprint:
+            raise ControlRefused("policy_fingerprint_mismatch")
 
     def _prepare(self, request: ControlRequest) -> _Prepared:
         """Validate, clean, resolve the target club and decide. Raises for anything not allowed."""
@@ -667,6 +673,7 @@ class ControlCenter:
             write_started = True
             record = self.backoffice.write(
                 reference=scope_key,
+                attempt=execution["attempts"],
                 tool_name=execution["tool_name"],
                 club_id=execution["target_club_id"],
                 subject=args.get("asset_id") or args.get("incident_id") or "SOP-VENDOR-v1",
@@ -688,6 +695,8 @@ class ControlCenter:
 
         try:
             result = self.breaker.call(dispatch)
+        except WriteFenced:
+            return self._fenced(execution, actor, claim.token)
         except Exception as exc:
             if write_started:
                 return self._unknown(execution, actor, "failed_after_write_started")
@@ -706,6 +715,27 @@ class ControlCenter:
         except (sqlite3.Error, RuntimeError, ControlRefused):
             return self._unknown(execution, actor, "result_not_recorded")
         return self._from_execution("executed", "written_once", execution, result.output)
+
+    def _fenced(self, execution: dict[str, Any], actor: str, token: str) -> Outcome:
+        """An operator revoked this attempt while it was stalled. It wrote nothing.
+
+        The execution is now the operator's to settle or replay, so its status is left alone. Only
+        this attempt's own claim is dropped. A newer attempt holds a claim with another token.
+        """
+        try:
+            self.idempotency.release(execution["scope_key"], token)
+            with self.store.transaction() as tx:
+                tx.audit(
+                    "execution_result",
+                    actor,
+                    "refused",
+                    "write_attempt_revoked",
+                    about=execution,
+                    attempt=execution["attempts"],
+                )
+        except sqlite3.Error:
+            pass  # a claim that is left behind blocks a replay until it is reconciled
+        return self._from_execution("refused", "write_attempt_revoked", execution)
 
     def _unknown(self, execution: dict[str, Any], actor: str, reason: str) -> Outcome:
         """The write may have happened. Keep the claim and wait for an operator."""

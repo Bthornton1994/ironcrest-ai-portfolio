@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import random
+from dataclasses import replace
 
 import pytest
 
@@ -99,13 +100,47 @@ def test_shipped_rules_do_not_depend_on_order():
         random.Random(seed).shuffle(rules)
         gateway = PolicyGateway(rules)
         assert [decide(*case, gateway=gateway) for case in cases] == expected
-        assert gateway.fingerprint() == PolicyGateway().fingerprint()
+        assert gateway.policy_fingerprint == PolicyGateway().policy_fingerprint
 
 
 def test_rules_are_pinned_to_the_policy_version():
-    # Approvals are bound to the version, so a rule change that keeps it would honour approvals
-    # given under the old rules. If this fails, raise POLICY_VERSION and then update the hash.
-    assert (POLICY_VERSION, PolicyGateway().fingerprint()) == ("ironcrest-control-v1", "72cdba9251642674fae92ea4446b8dca6547db45be84afb21a1ac31834b0c517")
+    # Approvals are bound to the hash as well, so a rule change that keeps the version cannot honour
+    # old approvals. This keeps the name honest: raise POLICY_VERSION, then update the hash.
+    assert (POLICY_VERSION, PolicyGateway().policy_fingerprint) == ("ironcrest-control-v1", "9c80ceedc2a75b52b667811438e3e18b8e172e31324f7209a175d77361971a60")
+
+
+def test_fingerprint_follows_the_meaning_of_the_rules():
+    base = PolicyRule("a", PERMIT, "a", actions=("x", "y"), roles=(STAFF,), relations=("own_club",), priorities=("P3",))
+
+    def of(*rules, version="v1"):
+        return PolicyGateway(rules, version).policy_fingerprint
+
+    assert of(base) == of(replace(base, actions=("y", "x", "y")))
+    others = [
+        of(base, version="v2"),
+        of(),
+        of(base, PolicyRule("b", FORBID, "b")),
+        *(
+            of(replace(base, **change))
+            for change in (
+                {"rule_id": "b"},
+                {"effect": ASK},
+                {"reason": "b"},
+                {"actions": ("x",)},
+                {"actions": ()},
+                {"roles": (MANAGER,)},
+                {"relations": ("cross_club",)},
+                {"priorities": ("P2",)},
+            )
+        ),
+    ]
+    assert len({of(base), *others}) == len(others) + 1
+
+
+def test_a_decision_names_the_rules_that_made_it():
+    for gateway in (PolicyGateway(), PolicyGateway(rules=())):  # a match, and the default forbid
+        decision = decide(STAFF, "search_sops", gateway=gateway)
+        assert decision.policy_fingerprint == gateway.policy_fingerprint
 
 
 def test_duplicate_rule_ids_are_rejected():

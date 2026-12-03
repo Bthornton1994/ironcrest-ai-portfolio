@@ -77,12 +77,16 @@ class PolicyRule:
         )
 
 
+_CONDITIONS = ("actions", "roles", "relations", "priorities")  # each one is a set: order means nothing
+
+
 @dataclass(frozen=True)
 class PolicyDecision:
     effect: Effect
     rule_ids: tuple[str, ...]  # the rules that decided; empty when nothing matched
     reasons: tuple[str, ...]
     policy_version: str
+    policy_fingerprint: str
 
 
 _CLUB_ROLES: tuple[Role, ...] = ("club_staff", "club_manager")
@@ -172,7 +176,11 @@ IRONCREST_RULES: tuple[PolicyRule, ...] = (
 
 
 class PolicyGateway:
-    """Evaluates a fixed rule set. Change a rule and ``policy_version`` must change with it."""
+    """Evaluates a fixed rule set.
+
+    ``policy_version`` is a name that people choose. ``policy_fingerprint`` is computed from the
+    rules, so it changes with them even if somebody forgets to change the name.
+    """
 
     def __init__(self, rules: Iterable[PolicyRule] = IRONCREST_RULES, policy_version: str = POLICY_VERSION):
         self.rules = tuple(rules)
@@ -191,10 +199,19 @@ class PolicyGateway:
                     rule_ids=tuple(r.rule_id for r in deciding),
                     reasons=tuple(sorted({r.reason for r in deciding})),
                     policy_version=self.policy_version,
+                    policy_fingerprint=self.policy_fingerprint,
                 )
-        return PolicyDecision("forbid", (), ("no_matching_permit",), self.policy_version)
+        return PolicyDecision("forbid", (), ("no_matching_permit",), self.policy_version, self.policy_fingerprint)
 
-    def fingerprint(self) -> str:
-        """SHA-256 of the rules. A test pins it to ``POLICY_VERSION``."""
-        rules = sorted((asdict(rule) for rule in self.rules), key=lambda r: r["rule_id"])
-        return hashlib.sha256(json.dumps(rules, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    @property
+    def policy_fingerprint(self) -> str:
+        """SHA-256 of the version and the active rules, whatever order they are written in.
+
+        It is computed on every use, so it always describes the rules that ``evaluate`` would apply.
+        """
+        rules = []
+        for rule in sorted(self.rules, key=lambda r: r.rule_id):
+            conditions = {name: sorted(set(getattr(rule, name))) for name in _CONDITIONS}
+            rules.append({**asdict(rule), **conditions})
+        blob = json.dumps({"policy_version": self.policy_version, "rules": rules}, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(blob.encode()).hexdigest()

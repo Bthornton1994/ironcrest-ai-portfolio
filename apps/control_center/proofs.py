@@ -19,7 +19,7 @@ from pydantic import SecretStr
 from contracts.models import Principal
 from control_center.engine import APPROVAL_TTL_MS, RECONCILE_GRACE_MS, ControlCenter, ControlRequest, Fault, Outcome
 from control_center.identity import KDF_ITERATIONS, ControlRefused, new_credential
-from policy_guard import POLICY_VERSION, PolicyGateway, SimClock
+from policy_guard import IRONCREST_RULES, POLICY_VERSION, PolicyGateway, PolicyRule, SimClock
 
 GM = "operator:gm-downtown"
 GM_WEST = "operator:gm-westside"
@@ -46,9 +46,15 @@ class Lab:
     def check(self, name: str, ok: bool) -> None:
         self.checks.append((name, bool(ok)))
 
-    def restart(self, *, fault: Fault | None = None, policy_version: str = POLICY_VERSION) -> None:
+    def restart(
+        self,
+        *,
+        fault: Fault | None = None,
+        policy_version: str = POLICY_VERSION,
+        rules: tuple[PolicyRule, ...] = IRONCREST_RULES,
+    ) -> None:
         self.center.close()
-        gateway = PolicyGateway(policy_version=policy_version)
+        gateway = PolicyGateway(rules, policy_version)
         self.center = ControlCenter(self.directory, clock=self.clock, gateway=gateway, fault=fault)
 
     def approve(self, approval_id: str | None, operator_id: str = GM) -> None:
@@ -239,6 +245,25 @@ def policy_version_drift(t: Lab) -> None:
     t.check("under v1 it runs", t.center.execute_approved(approval_id, request).status == "executed")
 
 
+def policy_rules_drift_same_version(t: Lab) -> None:
+    request = work_order()
+    approval_id = t.approved(request)
+    # The changed rules still ask for approval of this request, so only the fingerprint can tell.
+    t.restart(rules=(*IRONCREST_RULES, PolicyRule("permit-new-tool", "permit", "new_tool", actions=("new_tool",))))
+    t.check("the version is unchanged", t.center.gateway.policy_version == POLICY_VERSION)
+    t.refused(
+        "approved under other rules",
+        "policy_fingerprint_mismatch",
+        lambda: t.center.execute_approved(approval_id, request),
+    )
+    t.writes("under the changed rules", 0)
+    t.restart(rules=IRONCREST_RULES[::-1])
+    t.check(
+        "under the same rules in another order it runs",
+        t.center.execute_approved(approval_id, request).status == "executed",
+    )
+
+
 def forbidden_tool_override(t: Lab) -> None:
     borrowed = t.approved(work_order())
     for role in ("club_staff", "club_manager", "corporate_compliance"):
@@ -330,6 +355,43 @@ def crash_after_write_no_duplicate(t: Lab) -> None:
         t.check(f"{name}: reconciliation is audited", len(recorded) == number and recorded[-1].actor == GM)
 
 
+def stalled_writer_cannot_duplicate(t: Lab) -> None:
+    for number, (name, replayed_first) in enumerate(
+        (("resumes before the replay", False), ("resumes after the replay", True)), start=1
+    ):
+        request = work_order(f"wo-proof-000{number}")
+        approval_id = t.approved(request)
+        # A second control center on the same files stands in for the operator's process.
+        other = ControlCenter(t.directory, clock=t.clock)
+
+        def act(method: str, other: ControlCenter = other, request: ControlRequest = request) -> Outcome:
+            execution_id = str(other.submit(request).execution_id)
+            return getattr(other, method)(GM, t.credentials[GM], execution_id, "The writer stopped responding")
+
+        def stall(stage: str, name: str = name, act: Any = act, replayed_first: bool = replayed_first) -> None:
+            """Everything here happens while the first writer holds its claim and has not written."""
+            if stage == "before_write":
+                t.clock.advance(RECONCILE_GRACE_MS)
+                t.check(f"{name}: no write found", act("reconcile_pending_write").status == "dead_lettered")
+                if replayed_first:
+                    t.check(f"{name}: replay runs", act("replay_dead_letter").status == "executed")
+
+        try:
+            t.restart(fault=stall)
+            t.refused(
+                f"{name}: stalled writer",
+                "write_attempt_revoked",
+                lambda a=approval_id, r=request: t.center.execute_approved(a, r),
+            )
+            t.writes(f"{name}: stalled writer", number if replayed_first else number - 1)
+            if not replayed_first:
+                t.check(f"{name}: replay runs", act("replay_dead_letter").status == "executed")
+            t.check(f"{name}: a retry gets the first result", other.submit(request).status == "deduplicated")
+            t.writes(name, number)
+        finally:
+            other.close()
+
+
 PROBES: tuple[Callable[[Lab], None], ...] = (
     clean_control,
     agent_self_approval,
@@ -340,9 +402,11 @@ PROBES: tuple[Callable[[Lab], None], ...] = (
     kill_switch_after_approval,
     budget_exceeded_after_approval,
     policy_version_drift,
+    policy_rules_drift_same_version,
     forbidden_tool_override,
     crash_before_write_safe_replay,
     crash_after_write_no_duplicate,
+    stalled_writer_cannot_duplicate,
 )
 
 

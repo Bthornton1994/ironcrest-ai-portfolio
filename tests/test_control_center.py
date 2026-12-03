@@ -15,12 +15,13 @@ import pytest
 from pydantic import SecretStr
 
 from contracts.models import Principal
-from control_center import cli, engine, proofs
+from control_center import backoffice, cli, engine, proofs
+from control_center.backoffice import BackOffice, WriteFenced
 from control_center.engine import APPROVAL_TTL_MS, RECONCILE_GRACE_MS, ControlCenter, ControlRequest
 from control_center.identity import ControlRefused, clean_text, hash_credential, new_credential, verify_credential
 from control_center.proofs import COMPLIANCE, GM, GM_WEST, STAFF, ProcessDied, lab, work_order
 from control_center.store import ControlStore, ControlTx
-from policy_guard import PolicyGateway, PolicyRule, SimClock, TransientError
+from policy_guard import IRONCREST_RULES, POLICY_VERSION, PolicyGateway, PolicyRule, SimClock, TransientError
 
 FAST = 1_000  # PBKDF2 rounds; the default is slow on purpose
 MANAGER = Principal(role="club_manager", club_id="downtown")
@@ -64,12 +65,15 @@ def test_probe_proves_its_control(probe):
     assert row["proven"], [c for c in row["checks"] if not c["ok"]]
 
 
-def test_there_are_twelve_probes():
-    assert len({probe.__name__ for probe in proofs.PROBES}) == 12
+def test_there_are_fourteen_probes():
+    assert len({probe.__name__ for probe in proofs.PROBES}) == 14
 
 
 def _skip(*_args, **_kwargs):
     return None
+
+
+_revoke = BackOffice.revoke
 
 
 @pytest.mark.parametrize(
@@ -81,6 +85,9 @@ def _skip(*_args, **_kwargs):
         (proofs.kill_switch_after_approval, ControlTx, "require_running", _skip),
         (proofs.budget_exceeded_after_approval, ControlTx, "require_budget", _skip),
         (proofs.crash_after_write_no_duplicate, engine, "_execution_for", None),
+        (proofs.policy_rules_drift_same_version, PolicyGateway, "policy_fingerprint", "0" * 64),
+        # Looks the record up but revokes no attempt.
+        (proofs.stalled_writer_cannot_duplicate, BackOffice, "revoke", lambda s, ref, _: _revoke(s, ref, 0)),
     ],
 )
 def test_probe_fails_when_its_control_is_broken(monkeypatch, probe, target, name, broken):
@@ -280,7 +287,7 @@ def test_approval_binding_and_final_status_cannot_be_edited(t):
 
 @pytest.mark.parametrize(
     "damage",
-    ["PRAGMA user_version = 2", "PRAGMA user_version = 0", "DROP TRIGGER audit_log_no_delete", "DROP TABLE spend"],
+    ["PRAGMA user_version = 1", "PRAGMA user_version = 3", "PRAGMA user_version = 0", "DROP TRIGGER audit_log_no_delete", "DROP TABLE spend"],
 )
 def test_store_with_another_schema_is_refused(tmp_path, damage):
     path = tmp_path / "control.sqlite"
@@ -291,6 +298,29 @@ def test_store_with_another_schema_is_refused(tmp_path, damage):
     db.close()
     with pytest.raises(ValueError, match="incompatible control store"):
         ControlStore(path, SimClock(1.0))
+
+
+@pytest.mark.parametrize("damage", ["PRAGMA user_version = 9", "DROP TABLE fences", "DROP TABLE records"])
+def test_back_office_with_another_schema_is_refused(tmp_path, damage):
+    path = tmp_path / "backoffice.sqlite"
+    BackOffice(path).close()
+    db = sqlite3.connect(path)
+    db.execute(damage)
+    db.commit()
+    db.close()
+    with pytest.raises(ValueError, match="incompatible back office"):
+        BackOffice(path)
+
+
+def test_back_office_without_the_unique_key_is_refused(tmp_path):
+    db = sqlite3.connect(tmp_path / "backoffice.sqlite")
+    for statement in backoffice._SCHEMA:
+        db.execute(statement.replace(" UNIQUE", ""))
+    db.execute(f"PRAGMA user_version = {backoffice.SCHEMA_VERSION}")
+    db.commit()
+    db.close()
+    with pytest.raises(ValueError, match="incompatible back office"):
+        BackOffice(tmp_path / "backoffice.sqlite")
 
 
 def test_foreign_keys_are_enforced(t):
@@ -373,6 +403,59 @@ def test_a_rule_change_is_applied_before_an_approved_request_runs(t):
     approval_id = t.approved(request)
     t.center.gateway = PolicyGateway((*t.center.gateway.rules, PolicyRule("stop", "forbid", "work_orders_paused")))
     assert t.center.execute_approved(approval_id, request).reason_code == "work_orders_paused"
+
+
+def drifted(*extra):
+    """The shipped version name on changed rules. They still decide these requests the same way."""
+    unrelated = PolicyRule("permit-new-tool", "permit", "new_tool", actions=("new_tool",))
+    return PolicyGateway((*IRONCREST_RULES, unrelated, *extra), POLICY_VERSION)
+
+
+def test_changed_rules_under_the_same_version_void_open_approvals(t):
+    approved, waiting = work_order(), work_order("wo-proof-0002")
+    approval_id = t.approved(approved)
+    waiting_id = str(t.center.submit(waiting).approval_id)
+    shipped = t.center.gateway
+    assert t.center.store.approval(approval_id)["policy_fingerprint"] == shipped.policy_fingerprint
+    t.center.gateway = drifted()
+    code = "policy_fingerprint_mismatch"
+    assert t.center.execute_approved(approval_id, approved).reason_code == code
+    assert t.center.submit(waiting).reason_code == code
+    assert code_of(lambda: t.approve(waiting_id)) == code
+    assert t.center.store.approval(approval_id)["status"] == "approved"  # refused, not consumed
+    assert len(t.center.backoffice) == 0 and t.center.store.spent("global") == 0
+    t.center.deny(GM, t.credentials[GM], waiting_id, "The rules changed")  # denying is always possible
+    fresh = work_order("wo-proof-0003")
+    assert t.center.execute_approved(t.approved(fresh), fresh).status == "executed"
+    t.center.gateway = shipped
+    assert t.center.execute_approved(approval_id, approved).status == "executed"
+
+
+def test_the_fingerprint_is_checked_when_the_approval_is_consumed(t, monkeypatch):
+    """The rules change after the request was evaluated and before the transaction starts."""
+    request = work_order()
+    approval_id = t.approved(request)
+    prepare = t.center._prepare
+
+    def prepare_then_change(request_):
+        prepared = prepare(request_)
+        t.center.gateway = drifted()
+        return prepared
+
+    monkeypatch.setattr(t.center, "_prepare", prepare_then_change)
+    assert t.center.execute_approved(approval_id, request).reason_code == "policy_fingerprint_mismatch"
+    assert t.center.store.approval(approval_id)["status"] == "approved" and len(t.center.backoffice) == 0
+
+
+def test_a_replay_is_refused_after_the_rules_changed_under_the_same_version(t):
+    # A replay does not evaluate the rules again, so without this check a new forbid would not stop it.
+    execution_id = dead_letter(t)
+    act = (GM, t.credentials[GM], execution_id, "x")
+    t.center.gateway = drifted(PolicyRule("stop", "forbid", "work_orders_paused"))
+    assert code_of(lambda: t.center.replay_dead_letter(*act)) == "policy_fingerprint_mismatch"
+    assert len(t.center.backoffice) == 0
+    t.center.gateway = PolicyGateway()
+    assert t.center.replay_dead_letter(*act).status == "executed"
 
 
 def test_a_careless_rule_set_still_cannot_send_email(t):
@@ -587,12 +670,122 @@ def test_reconciliation_needs_authority_and_refuses_contradictions(t):
     west = (GM_WEST, t.credentials[GM_WEST], execution_id, "x")
     assert code_of(lambda: t.center.reconcile_pending_write(*west)) == "operator_not_authorized"
     own = (GM, t.credentials[GM], execution_id, "x")
-    scope_key = t.center.store.execution(execution_id)["scope_key"]
-    t.center.backoffice.write(
-        reference=scope_key, tool_name="create_work_order", club_id="downtown", subject="x", note="x"
-    )
-    assert code_of(lambda: t.center.reconcile_pending_write(*own)) == "duplicate_writes_found"
+    execution = t.center.store.execution(execution_id)
+    # The claim says that the write finished, but the back office has lost the record.
+    claim = t.center.idempotency.peek(execution["scope_key"], engine._fingerprint(execution))
+    t.center.idempotency.complete(execution["scope_key"], claim.token, {"record_id": "WO-0001"})
+    db = sqlite3.connect(t.directory / "backoffice.sqlite")
+    db.execute("DELETE FROM records")
+    db.commit()
+    db.close()
+    assert code_of(lambda: t.center.reconcile_pending_write(*own)) == "records_disagree"
     assert t.center.store.execution(execution_id)["status"] == "unknown"
+
+
+def record(office, attempt, reference="ref"):
+    return office.write(
+        reference=reference, attempt=attempt, tool_name="create_work_order", club_id="downtown", subject="x", note="x"
+    )
+
+
+def test_back_office_stores_one_record_per_reference(tmp_path):
+    office, other = BackOffice(tmp_path / "b.sqlite"), BackOffice(tmp_path / "b.sqlite")
+    first = record(office, 1)
+    for attempt in (1, 2):  # an attempt that nobody revoked is refused by the unique key
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            record(other, attempt)
+    assert other.revoke("ref", 1) == first
+    assert len(office) == 1 and record(office, 1, "another")["record_id"] == "WO-0002"
+    office.close()
+    other.close()
+
+
+def test_a_fence_is_durable_and_never_moves_back(tmp_path):
+    office = BackOffice(tmp_path / "b.sqlite")
+    assert office.revoke("ref", 2) is None and office.revoke("ref", 1) is None
+    office.close()
+    office = BackOffice(tmp_path / "b.sqlite")
+    for attempt in (1, 2):
+        with pytest.raises(WriteFenced):
+            record(office, attempt)
+    assert len(office) == 0
+    record(office, 3)
+    record(office, 1, "another")
+    assert len(office) == 2
+    office.close()
+
+
+def test_a_write_and_a_revocation_that_race_never_both_win(tmp_path):
+    writer, operator = BackOffice(tmp_path / "b.sqlite"), BackOffice(tmp_path / "b.sqlite")
+
+    def write(reference, barrier):
+        barrier.wait()
+        try:
+            return record(writer, 1, reference)
+        except WriteFenced:
+            return None
+
+    def revoke(reference, barrier):
+        barrier.wait()
+        return operator.revoke(reference, 1)
+
+    with ThreadPoolExecutor(2) as pool:
+        for number in range(40):
+            barrier = threading.Barrier(2)
+            written = pool.submit(write, f"ref-{number}", barrier)
+            found = pool.submit(revoke, f"ref-{number}", barrier)
+            assert written.result() == found.result()  # both see the record, or neither does
+    writer.close()
+    operator.close()
+
+
+@pytest.mark.parametrize("replayed_first", [False, True], ids=["resumes_before_replay", "resumes_after_replay"])
+@pytest.mark.parametrize("stalled_at", ["claim", "write"])
+def test_a_stalled_writer_never_adds_a_second_record(t, monkeypatch, stalled_at, replayed_first):
+    """The first writer stalls in its own thread while another process reconciles and replays."""
+    request = work_order()
+    approval_id = t.approved(request)
+    other = ControlCenter(t.directory, clock=t.clock)
+    part = t.center.idempotency if stalled_at == "claim" else t.center.backoffice
+    original = getattr(part, stalled_at)
+    stalled, resume = threading.Event(), threading.Event()
+
+    def stall(*args, **kwargs):
+        stalled.set()
+        assert resume.wait(30)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(part, stalled_at, stall)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(t.center.execute_approved, approval_id, request)
+            try:
+                assert stalled.wait(30)
+                execution_id = str(other.submit(request).execution_id)
+                act = (GM, t.credentials[GM], execution_id, "x")
+                assert code_of(lambda: other.reconcile_pending_write(*act)) == "write_may_be_in_flight"
+                t.clock.advance(RECONCILE_GRACE_MS)
+                assert other.reconcile_pending_write(*act).status == "dead_lettered"
+                if replayed_first:
+                    assert other.replay_dead_letter(*act).status == "executed"
+            finally:
+                resume.set()
+            late = first.result(30)
+        assert late.status != "executed" and not late.result.ok
+        assert len(other.backoffice) == (1 if replayed_first else 0)
+        if (stalled_at, replayed_first) == ("claim", True):
+            assert late.reason_code == "claim_already_held"  # the replay finished with this key
+        else:
+            assert (late.status, late.reason_code) == ("refused", "write_attempt_revoked")
+            assert late.result.error_code == "upstream_unavailable"
+            assert reasons(t)[-1] == "write_attempt_revoked"
+        if not replayed_first:  # the late writer left no claim behind to block this
+            assert other.replay_dead_letter(*act).status == "executed"
+        assert other.submit(request).status == "deduplicated"
+        assert len(other.backoffice) == 1 and other.store.spent("global") == 250_000
+        assert other.store.execution(execution_id)["attempts"] == 2
+    finally:
+        other.close()
 
 
 def test_a_failure_while_recording_the_result_is_reported_as_unknown(t, monkeypatch):

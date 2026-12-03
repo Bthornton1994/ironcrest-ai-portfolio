@@ -25,7 +25,7 @@ from control_center.identity import ControlRefused, CredentialHash, Operator
 from policy_guard import Clock, DeadLetterQueue
 from policy_guard.resilience import DeadLetter
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2 added policy_fingerprint
 GLOBAL = "global"
 SCOPES = (GLOBAL, *CLUB_IDS)
 
@@ -42,7 +42,7 @@ _ROLE = "CHECK ({} IN ('club_staff', 'club_manager', 'corporate_compliance'))"
 BINDING = (
     "approval_id", "agent_id", "on_behalf_of_role", "on_behalf_of_club", "tool_name", "args_json",
     "canonical_args_sha256", "target_club_id", "idempotency_key", "scope_key", "policy_version",
-    "created_at_ms", "expires_at_ms",
+    "policy_fingerprint", "created_at_ms", "expires_at_ms",
 )  # fmt: skip
 
 _REQUEST_COLUMNS = f"""
@@ -54,7 +54,8 @@ _REQUEST_COLUMNS = f"""
   canonical_args_sha256 TEXT NOT NULL,
   target_club_id TEXT NOT NULL {_CLUB.format("target_club_id")},
   idempotency_key TEXT NOT NULL,
-  policy_version TEXT NOT NULL,"""
+  policy_version TEXT NOT NULL,
+  policy_fingerprint TEXT NOT NULL CHECK (length(policy_fingerprint) = 64),"""
 
 _SCHEMA = (
     f"""CREATE TABLE operators (
@@ -130,14 +131,48 @@ def _schema_of(db: sqlite3.Connection) -> list[tuple[str, str, str]]:
     ).fetchall()
 
 
-def _expected_schema() -> list[tuple[str, str, str]]:
+def _expected_schema(statements: tuple[str, ...]) -> list[tuple[str, str, str]]:
     db = sqlite3.connect(":memory:")
     try:
-        for statement in _SCHEMA:
+        for statement in statements:
             db.execute(statement)
         return _schema_of(db)
     finally:
         db.close()
+
+
+def create_or_verify_schema(db: sqlite3.Connection, statements: tuple[str, ...], version: int, name: str) -> bool:
+    """Create the schema in a new file (returns True), or refuse a file that has any other one.
+
+    Call it inside a write transaction, so that two processes cannot both create it.
+    """
+    (found_version,) = db.execute("PRAGMA user_version").fetchone()
+    found = _schema_of(db)
+    if found_version == 0 and not found:
+        for statement in statements:
+            db.execute(statement)
+        db.execute(f"PRAGMA user_version = {version}")
+        return True
+    if found_version != version or found != _expected_schema(statements):
+        raise ValueError(
+            f"incompatible {name}: found schema version {found_version}, need {version} with its"
+            " exact tables and triggers. There is no automatic upgrade; keep the file."
+        )
+    return False
+
+
+@contextmanager
+def immediate(db: sqlite3.Connection, lock: threading.Lock) -> Iterator[None]:
+    """One ``BEGIN IMMEDIATE`` transaction: it holds the file's write lock from the start."""
+    with lock:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
 
 
 def create_private_file(path: Path) -> None:
@@ -298,12 +333,7 @@ class ControlStore:
 
     def _open_schema(self) -> None:
         with self.transaction() as tx:
-            (version,) = tx.db.execute("PRAGMA user_version").fetchone()
-            found = _schema_of(tx.db)
-            if version == 0 and not found:
-                for statement in _SCHEMA:
-                    tx.db.execute(statement)
-                tx.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            if create_or_verify_schema(tx.db, _SCHEMA, SCHEMA_VERSION, "control store"):
                 for scope in SCOPES:
                     tx.insert("kill_switches", scope=scope, engaged=0, reason="initial", changed_at_ms=tx.now_ms)
                     cap = DEFAULT_GLOBAL_CAP_MICRO if scope == GLOBAL else DEFAULT_CLUB_CAP_MICRO
@@ -311,24 +341,12 @@ class ControlStore:
                         "budget_caps", scope=scope, cap_micro_usd=cap, reason="initial", changed_at_ms=tx.now_ms
                     )
                 tx.audit("store_created", "system", "ok", "initial", schema_version=SCHEMA_VERSION)
-            elif version != SCHEMA_VERSION or found != _expected_schema():
-                raise ValueError(
-                    f"incompatible control store: found schema version {version}, need {SCHEMA_VERSION} with its"
-                    " exact tables and triggers. There is no automatic upgrade; keep the file."
-                )
 
     @contextmanager
     def transaction(self) -> Iterator[ControlTx]:
-        with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                # Read after the lock is held, so waiting for it cannot outlive a deadline.
-                yield ControlTx(self._db, int(self.clock.now_ms()))
-                self._db.execute("COMMIT")
-            except BaseException:
-                if self._db.in_transaction:
-                    self._db.execute("ROLLBACK")
-                raise
+        with immediate(self._db, self._lock):
+            # Read after the lock is held, so waiting for it cannot outlive a deadline.
+            yield ControlTx(self._db, int(self.clock.now_ms()))
 
     def close(self) -> None:
         with self._lock:

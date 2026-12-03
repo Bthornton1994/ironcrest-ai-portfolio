@@ -181,36 +181,40 @@ Not covered on either platform: a process with the same user's rights can create
 
 **Consequences.** With `--host 0.0.0.0` the server listens on every interface but still refuses a request addressed to the machine's LAN name or address; give that name or address as `--host` instead. The checks protect against web pages, not against other programs on the machine, which can send any header.
 
-## ADR-013 — The Agent Control Center decides in code and writes at most once per approval
+## ADR-013 — The Agent Control Center decides in code, and its SQLite back office stores at most one record per approval
 
 **Status:** accepted (Slice C1)
 
 **Context.** An agent that can open work orders and escalate incidents needs limits it cannot talk its way past: rules, a person's approval for the riskier actions, a stop button and a spending cap. Those limits must also survive a restart, and a crash must not turn one approval into two writes.
 
-**Decision: default deny.** `policy_guard/gateway.py` evaluates explicit rules against the agent, the caller's role and club, the tool, its priority and the club that owns the record. Any matching forbid wins, then any approval requirement, then a permit, whatever the order of the rules. No match is a forbid. The owning club comes from the registry, not from the request, and a missing record is refused in the same way as another club's. A test pins a hash of the rules to `POLICY_VERSION`, so a changed rule needs a new version. `ToolRouter` still validates every call behind the gateway. Its default allowlist, which Project 1 uses, is unchanged.
+**Decision: default deny.** `policy_guard/gateway.py` evaluates explicit rules against the agent, the caller's role and club, the tool, its priority and the club that owns the record. Any matching forbid wins, then any approval requirement, then a permit, whatever the order of the rules. No match is a forbid. The owning club comes from the registry, not from the request, and a missing record is refused in the same way as another club's. The gateway computes `policy_fingerprint`, a SHA-256 of the version and the active rules that does not depend on their order. A test pins it to `POLICY_VERSION`, so a changed rule needs a new version. `ToolRouter` still validates every call behind the gateway. Its default allowlist, which Project 1 uses, is unchanged.
 
-**Decision: an approval covers one exact request, once.** It is bound to the agent, the caller's role and club, the tool, a SHA-256 of the cleaned arguments, the target club, the idempotency key and the policy version, and it expires 15 minutes after the request. The agent must present the same request again. One transaction re-checks the binding, expiry, policy version, kill switch and budget, consumes the approval, reserves the simulated spend and records the execution. If any check fails, none of that is kept. Agents have no credentials, and operator actions accept only an enrolled `operator:` identity with its credential, which is stored as a salted PBKDF2 hash. Managers decide for their own club. Rate-card exports and budget caps need compliance, and a manager cannot release a stop that compliance set.
+**Decision: an approval covers one exact request, once.** It is bound to the agent, the caller's role and club, the tool, a SHA-256 of the cleaned arguments, the target club, the idempotency key, the policy version and the policy fingerprint, and it expires 15 minutes after the request. The agent must present the same request again. One transaction re-checks the binding, expiry, policy version, policy fingerprint, kill switch and budget, consumes the approval, reserves the simulated spend and records the execution. If any check fails, none of that is kept. Because the fingerprint comes from the rules, changed rules void open approvals and block replays even when somebody keeps the version name. Agents have no credentials, and operator actions accept only an enrolled `operator:` identity with its credential, which is stored as a salted PBKDF2 hash. Managers decide for their own club. Rate-card exports and budget caps need compliance, and a manager cannot release a stop that compliance set.
 
 **Decision: an uncertain write waits for a person.** Control state, idempotency claims and the back office are three files without a shared transaction. The order is: admit, claim the key, write, complete the claim, record success.
 
+The back office enforces the single record itself, because only it can do so in the transaction that writes. The request's scoped key (club, tool and idempotency key) is `UNIQUE` there. Each write also carries its attempt number, which goes up with every replay, and the back office refuses an attempt that has been revoked.
+
 | Failure | State | Way out |
 |---|---|---|
-| Error before the write | Claim released, spend returned, dead-lettered with its original key | An operator replays it; kill switch, budget and policy version are checked again |
+| Error before the write | Claim released, spend returned, dead-lettered with its original key | An operator replays it; kill switch, budget, policy version and policy fingerprint are checked again |
 | Error once the write has started | `write_status_unknown`, claim kept | `reconcile_pending_write` |
 | Process death at any step after admission | Execution stays `executing`; a retry gets `write_status_unknown` | `reconcile_pending_write`, after 60 seconds |
+| Writer stalls, is reconciled, then continues | Its attempt is revoked: the write is refused with `write_attempt_revoked`, whether or not the replay has run | An operator's replay, if it has not run yet; it is the only attempt that can write |
 
-Reconciliation takes its answer from the back-office record, not from the operator, and never writes there. If the record exists, the execution succeeded. If it does not, the request is dead-lettered and can be replayed. Nothing retries a write automatically.
+Reconciliation takes its answer from the back-office record, not from the operator, and never adds a record. If the record exists, the execution succeeded. If it does not, the same `BEGIN IMMEDIATE` transaction that found nothing revokes the attempt. The request is then dead-lettered and can be replayed. Nothing retries a write automatically.
 
 **Threat model.** This demonstrates separation of duties in a local CLI on synthetic data. It is not production authentication: there is no identity provider, OAuth, session, credential rotation, lockout or rate limit.
 
 - *Trusted host.* The host program states which agent is calling and for which role and club. Neither is authenticated. Callers are roles, not people, so nothing stops one person from being behind both the request and the approval.
-- *Same OS user.* Anyone who can write to the files is outside the boundary. The triggers stop an `UPDATE`, `DELETE` or `INSERT OR REPLACE` on the audit log, but such a user can drop them. Opening the store refuses a changed schema; it does not detect rewritten rows. The files are created with mode 0600 on POSIX. On Windows they inherit the directory's permissions.
+- *Same OS user.* Anyone who can write to the files is outside the boundary. The triggers stop an `UPDATE`, `DELETE` or `INSERT OR REPLACE` on the audit log, but such a user can drop them. Opening the control store or the back office refuses a changed schema, or one from an earlier version, which is not upgraded. It does not detect rewritten rows. The files are created with mode 0600 on POSIX. On Windows they inherit the directory's permissions.
 - *Clock.* Expiry uses the system clock, so setting it back extends an approval.
 
 **Consequences.**
 
-- A writer that stalls for more than 60 seconds and then continues can still write after an operator has reconciled and replayed the request. That would be a duplicate. Closing this gap needs a back office that enforces the key itself; this one deliberately does not, so that a duplicate would be visible.
+- The single-record guarantee covers one back-office SQLite file on one machine, written only through this code. It is not exactly-once delivery to an outside system: a real one would have to enforce the key and the attempt itself, or a stalled writer could duplicate there. Deleting the file or restoring an older copy loses its records and revocations.
+- The 60-second wait is not what prevents duplicates. It only avoids revoking a writer that is merely slow. A slower one is refused and needs an operator's replay.
 - The kill switch stops new calls, reads included. It does not interrupt a write that was already admitted.
 - Budget caps are lifetime totals of simulated cost, not a daily allowance. Circuit breaker state is per process and is lost on restart.
 - Credentials and PII are removed from free text by pattern before it is hashed or stored. A name, or a secret in an unknown shape, is not recognised.
-- `control-center prove-controls` runs 12 probes, one clean run and 11 attacks or failures, and exits 0 only if every control holds. It proves those cases, not the absence of others.
+- `control-center prove-controls` runs 14 probes, one clean run and 13 attacks or failures, and exits 0 only if every control holds. It proves those cases, not the absence of others.
