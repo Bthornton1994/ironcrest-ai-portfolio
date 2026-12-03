@@ -1,0 +1,621 @@
+"""Agent Control Center: identity, durable state, approvals, limits, and crash recovery."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import stat
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+import pytest
+from pydantic import SecretStr
+
+from contracts.models import Principal
+from control_center import cli, engine, proofs
+from control_center.engine import APPROVAL_TTL_MS, RECONCILE_GRACE_MS, ControlCenter, ControlRequest
+from control_center.identity import ControlRefused, clean_text, hash_credential, new_credential, verify_credential
+from control_center.proofs import COMPLIANCE, GM, GM_WEST, STAFF, ProcessDied, lab, work_order
+from control_center.store import ControlStore, ControlTx
+from policy_guard import PolicyGateway, PolicyRule, SimClock, TransientError
+
+FAST = 1_000  # PBKDF2 rounds; the default is slow on purpose
+MANAGER = Principal(role="club_manager", club_id="downtown")
+CORPORATE = Principal(role="corporate_compliance", club_id="downtown")
+
+
+@pytest.fixture
+def t():
+    with lab(FAST) as made:
+        yield made
+
+
+def ask(tool, arguments, caller=STAFF, key=None, agent="agent:triage-bot"):
+    return ControlRequest(agent, caller, tool, arguments, key)
+
+
+def escalation(incident="INC-1002", caller=STAFF, key="esc-test-0001", reason="Needs a manager"):
+    return ask("escalate_incident", {"incident_id": incident, "reason": reason}, caller, key)
+
+
+def export(key="exp-test-0001", caller=CORPORATE):
+    return ask("export_vendor_rate_card", {"vendor": "Synthetic Treadmills"}, caller, key)
+
+
+def code_of(action):
+    with pytest.raises(ControlRefused) as caught:
+        action()
+    return caught.value.code
+
+
+def reasons(t):
+    return [e.reason_code for e in t.center.store.audit_entries()]
+
+
+# --------------------------------------------------------------------------- probes and CLI
+
+
+@pytest.mark.parametrize("probe", proofs.PROBES, ids=lambda p: p.__name__)
+def test_probe_proves_its_control(probe):
+    row = proofs.run_probe(probe, FAST)
+    assert row["proven"], [c for c in row["checks"] if not c["ok"]]
+
+
+def test_there_are_twelve_probes():
+    assert len({probe.__name__ for probe in proofs.PROBES}) == 12
+
+
+def _skip(*_args, **_kwargs):
+    return None
+
+
+@pytest.mark.parametrize(
+    ("probe", "target", "name", "broken"),
+    [
+        (proofs.agent_self_approval, engine, "verify_credential", lambda *_: True),
+        (proofs.wrong_club_operator_approval, engine, "may_govern_request", lambda *_: True),
+        (proofs.tampered_args_replay, engine, "_fingerprint", lambda row: "same"),
+        (proofs.kill_switch_after_approval, ControlTx, "require_running", _skip),
+        (proofs.budget_exceeded_after_approval, ControlTx, "require_budget", _skip),
+        (proofs.crash_after_write_no_duplicate, engine, "_execution_for", None),
+    ],
+)
+def test_probe_fails_when_its_control_is_broken(monkeypatch, probe, target, name, broken):
+    if broken is None:  # pretend that every unknown write was dead-lettered, so replays are blind
+        original = engine._execution_for
+        broken = lambda tx, who, i: {**original(tx, who, i), "status": "dead_letter"}  # noqa: E731
+    monkeypatch.setattr(target, name, broken)
+    assert not proofs.run_probe(probe, FAST)["proven"]
+
+
+def test_a_probe_that_checks_nothing_or_stops_early_is_not_proven():
+    def empty(_t):
+        pass
+
+    def broken(t):
+        t.check("fine", True)
+        raise RuntimeError
+
+    assert not proofs.run_probe(empty, FAST)["proven"]
+    assert not proofs.run_probe(broken, FAST)["proven"]
+
+
+def test_cli_demo(capsys):
+    assert cli.main(["demo"]) == 0
+    out = capsys.readouterr().out
+    assert "100% SYNTHETIC DATA" in out and "icop_" not in out
+
+
+def test_cli_prove_controls_writes_the_proof_and_fails_if_one_control_fails(monkeypatch, tmp_path, capsys):
+    rows = [{"probe": "a", "proven": True, "checks": [{"check": "x", "ok": True}]}]
+    monkeypatch.setattr(cli, "run_probes", lambda: rows)
+    assert cli.main(["prove-controls", "--output-dir", str(tmp_path)]) == 0
+    raw = (tmp_path / "control_proof.json").read_bytes()
+    assert b"\r" not in raw and json.loads(raw)["proven"] is True
+    rows.append({"probe": "b", "proven": False, "checks": [{"check": "y", "ok": False}]})
+    assert cli.main(["prove-controls", "--output-dir", str(tmp_path)]) == 1
+    assert "NOT PROVEN b" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- identity
+
+
+def test_credentials_are_random_salted_and_verified():
+    credential = new_credential()
+    stored = hash_credential(credential, FAST)
+    assert verify_credential(credential, stored)
+    assert not verify_credential(new_credential(), stored)
+    assert not verify_credential(credential, None)
+    assert hash_credential(credential, FAST).digest != stored.digest
+    assert credential.get_secret_value() not in repr(credential) + repr(stored)
+
+
+def test_no_agent_can_be_enrolled_as_an_operator(t):
+    template = engine.DEFAULT_OPERATORS[0]
+    for changes in ({"operator_id": "agent:triage-bot"}, {"operator_id": "operator:x", "role": "club_staff"}):
+        with pytest.raises(sqlite3.IntegrityError):
+            t.center.enroll_operators((replace(template, **changes),), FAST)
+    assert code_of(lambda: t.center.enroll_operators(iterations=FAST)) == "operator_already_enrolled"
+
+
+def test_agents_are_refused_on_every_operator_action(t):
+    approval_id = str(t.center.submit(work_order()).approval_id)
+    for actor, credential in (
+        ("agent:triage-bot", t.credentials[COMPLIANCE]),
+        ("operator:nobody", t.credentials[COMPLIANCE]),
+        (COMPLIANCE, SecretStr("")),
+    ):
+        for action in (
+            lambda: t.center.approve(actor, credential, approval_id, "ok"),
+            lambda: t.center.deny(actor, credential, approval_id, "ok"),
+            lambda: t.center.set_kill_switch(actor, credential, "global", engaged=False, reason="ok"),
+            lambda: t.center.set_budget_cap(actor, credential, "global", 900, "ok"),
+            lambda: t.center.replay_dead_letter(actor, credential, "exe_x", "ok"),
+            lambda: t.center.reconcile_pending_write(actor, credential, "exe_x", "ok"),
+        ):
+            assert code_of(action) == "operator_authentication_failed"
+    assert t.center.store.approval(approval_id)["status"] == "pending"
+
+
+@pytest.mark.parametrize("agent", ["operator:gm-downtown", "agent:unregistered", "agent:", "agent:triage-bot\n"])
+def test_only_registered_agents_may_submit(t, agent):
+    assert t.center.submit(replace(work_order(), agent_id=agent)).reason_code == "unknown_agent"
+
+
+def test_operator_authority_is_scoped(t):
+    c, creds = t.center, t.credentials
+    westside = ask(
+        "create_work_order",
+        {
+            "club_id": "westside",
+            "asset_id": "WS-TREADMILL-01",
+            "priority": "P3",
+            "summary": "x",
+            "idempotency_key": "ws-test-0001",
+        },
+        CORPORATE,
+    )
+    cross = str(c.submit(westside).approval_id)
+    rate_card = str(c.submit(export()).approval_id)
+    assert code_of(lambda: t.approve(cross, GM)) == "operator_not_authorized"
+    assert code_of(lambda: t.approve(rate_card, GM)) == "operator_not_authorized"
+    t.approve(cross, GM_WEST)
+    t.approve(rate_card, COMPLIANCE)
+    assert c.execute_approved(rate_card, export()).status == "executed"
+
+    def stop(who, scope, engaged=True):
+        c.set_kill_switch(who, creds[who], scope, engaged=engaged, reason="Test")
+
+    assert code_of(lambda: stop(GM, "global")) == "operator_not_authorized"
+    assert code_of(lambda: stop(GM, "westside")) == "operator_not_authorized"
+    assert code_of(lambda: stop(COMPLIANCE, "nowhere")) == "invalid_scope"
+    assert code_of(lambda: c.set_budget_cap(GM, creds[GM], "downtown", 1, "x")) == "operator_not_authorized"
+    stop(GM, "downtown")
+    stop(GM, "downtown", engaged=False)
+    stop(COMPLIANCE, "downtown")
+    for engaged in (False, True):  # neither release it nor take it over
+        assert code_of(lambda e=engaged: stop(GM, "downtown", e)) == "operator_not_authorized"
+
+
+def test_cross_club_and_missing_records_look_the_same(t):
+    for make in (
+        lambda incident: ask("get_incident", {"incident_id": incident}),
+        lambda incident: escalation(incident),
+        lambda incident: escalation(incident, MANAGER),
+    ):
+        other_club, missing = t.center.submit(make("INC-1008")), t.center.submit(make("INC-9999"))
+        assert other_club.reason_code == missing.reason_code == "resource_out_of_scope"
+        assert other_club.result is None and missing.result is None
+    # The club a caller names does not matter, only the one that owns the asset.
+    assert t.center.submit(work_order(asset_id="WS-TREADMILL-01")).reason_code == "resource_out_of_scope"
+
+
+# --------------------------------------------------------------------------- storage
+
+
+def test_no_plaintext_credentials_or_personal_data_are_stored(t):
+    email, phone, secret = "pat.example@mail.example", "555-867-5309", "hunter2-hunter2"
+    credential = t.credentials[GM].get_secret_value()
+    text = f"Call {phone} or {email}, password: {secret}, {credential}"
+    request = work_order(summary=text)
+    approval_id = str(t.center.submit(request).approval_id)
+    t.center.approve(GM, t.credentials[GM], approval_id, text)
+    assert t.center.execute_approved(approval_id, request).status == "executed"
+    t.center.submit(ask("search_sops", {"query": text}))
+    t.center.submit(ask("send_external_email", {"to": email, "body": text}))
+    t.center.submit(ask(text, {text: text}, agent=text))
+    t.center.submit(replace(escalation(), idempotency_key=credential[:60]))
+    t.center.submit(replace(escalation(), idempotency_key="2125551234"))
+    t.center.execute_approved(credential, request)
+    for wrong in (credential, email):
+        code_of(lambda w=wrong: t.center.approve(w, t.credentials[GM], w, "ok"))
+        code_of(lambda w=wrong: t.center.set_kill_switch(GM, t.credentials[GM], w, engaged=True, reason="ok"))
+        code_of(lambda: t.center.approve(GM, SecretStr("icop_wrong"), approval_id, "ok"))
+    t.center.close()
+    files = list(t.directory.iterdir())
+    assert len(files) >= 3
+    for path in files:
+        blob = path.read_bytes()
+        for raw in (email, phone, secret, credential, credential[:40], "2125551234"):
+            assert raw.encode() not in blob, path.name
+
+
+def test_clean_text_leaves_ordinary_text_alone():
+    ordinary = "Token machine by the secret garden sauna needs a password reset; bearer is out"
+    assert clean_text(ordinary) == ordinary
+    assert clean_text(clean_text("api key = abc123")) == "[REDACTED_SECRET]"
+
+
+def test_audit_log_is_append_only(t):
+    db = sqlite3.connect(t.directory / "control.sqlite")
+    before = db.execute("SELECT * FROM audit_log").fetchall()
+    first = before[0]
+    marks = ", ".join("?" * len(first))
+    for statement, params in (
+        ("UPDATE audit_log SET outcome = 'x'", ()),
+        ("UPDATE OR REPLACE audit_log SET seq = 2 WHERE seq = 1", ()),
+        ("DELETE FROM audit_log", ()),
+        ("DELETE FROM audit_log WHERE seq = 1", ()),
+        (f"INSERT OR REPLACE INTO audit_log VALUES ({marks})", (*first[:2], "forged", *first[3:])),
+    ):
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute(statement, params)
+    assert db.execute("SELECT * FROM audit_log").fetchall() == before
+    db.close()
+
+
+def test_approval_binding_and_final_status_cannot_be_edited(t):
+    request = work_order()
+    approval_id = t.approved(request)
+    t.center.execute_approved(approval_id, request)
+    db = sqlite3.connect(t.directory / "control.sqlite")
+    for change in ("expires_at_ms = expires_at_ms + 1", "target_club_id = 'harbor'", "status = 'approved'"):
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(f"UPDATE approvals SET {change}")
+    db.close()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["PRAGMA user_version = 2", "PRAGMA user_version = 0", "DROP TRIGGER audit_log_no_delete", "DROP TABLE spend"],
+)
+def test_store_with_another_schema_is_refused(tmp_path, damage):
+    path = tmp_path / "control.sqlite"
+    ControlStore(path, SimClock(1.0)).close()
+    db = sqlite3.connect(path)
+    db.execute(damage)
+    db.commit()
+    db.close()
+    with pytest.raises(ValueError, match="incompatible control store"):
+        ControlStore(path, SimClock(1.0))
+
+
+def test_foreign_keys_are_enforced(t):
+    with pytest.raises(sqlite3.IntegrityError), t.center.store.transaction() as tx:
+        tx.db.execute("UPDATE kill_switches SET changed_by = 'operator:ghost'")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_files_are_private(t):
+    for path in t.directory.iterdir():
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+# --------------------------------------------------------------------------- approvals
+
+
+def test_concurrent_executions_consume_an_approval_once(t):
+    request = work_order()
+    approval_id = t.approved(request)
+    # A second control center on the same files stands in for a second process.
+    other = ControlCenter(t.directory, clock=t.clock)
+    barrier = threading.Barrier(8)
+
+    def run(number):
+        barrier.wait()
+        return (t.center, other)[number % 2].execute_approved(approval_id, request)
+
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            outcomes = list(pool.map(run, range(8)))
+    finally:
+        other.close()
+    assert sorted(o.status for o in outcomes) == ["executed"] + ["refused"] * 7
+    assert {o.reason_code for o in outcomes if o.status == "refused"} == {"approval_consumed"}
+    assert len(t.center.backoffice) == 1
+
+
+def test_concurrent_permitted_submissions_write_once(t):
+    request = work_order(priority="P3")
+    barrier = threading.Barrier(6)
+
+    def run(_):
+        barrier.wait()
+        return t.center.submit(request).status
+
+    with ThreadPoolExecutor(6) as pool:
+        statuses = list(pool.map(run, range(6)))
+    assert statuses.count("executed") == 1
+    assert set(statuses) <= {"executed", "deduplicated", "write_status_unknown"}
+    assert len(t.center.backoffice) == 1 and t.center.store.spent("global") == 250_000
+
+
+def test_repeated_submission_reuses_the_open_approval(t):
+    first, second = t.center.submit(work_order()), t.center.submit(work_order())
+    assert first.approval_id == second.approval_id
+    assert t.center.submit(work_order(summary="Something else")).reason_code == "idempotency_conflict"
+
+
+def test_denied_and_undecided_approvals_do_not_run(t):
+    request = work_order()
+    approval_id = str(t.center.submit(request).approval_id)
+    assert t.center.execute_approved(approval_id, request).reason_code == "approval_pending"
+    t.center.deny(GM, t.credentials[GM], approval_id, "Not needed")
+    assert t.center.execute_approved(approval_id, request).reason_code == "approval_denied"
+    assert code_of(lambda: t.approve(approval_id)) == "approval_denied"
+    assert t.center.execute_approved("apr_" + "0" * 32, request).reason_code == "approval_not_found"
+    assert len(t.center.backoffice) == 0
+
+
+def test_expired_request_cannot_be_approved_but_can_be_asked_again(t):
+    old = str(t.center.submit(work_order()).approval_id)
+    t.clock.advance(APPROVAL_TTL_MS)
+    assert code_of(lambda: t.approve(old)) == "approval_expired"
+    assert t.center.store.approval(old)["status"] == "expired"
+    assert t.center.submit(work_order()).approval_id != old
+
+
+def test_a_rule_change_is_applied_before_an_approved_request_runs(t):
+    request = work_order()
+    approval_id = t.approved(request)
+    t.center.gateway = PolicyGateway((*t.center.gateway.rules, PolicyRule("stop", "forbid", "work_orders_paused")))
+    assert t.center.execute_approved(approval_id, request).reason_code == "work_orders_paused"
+
+
+def test_a_careless_rule_set_still_cannot_send_email(t):
+    t.center.gateway = PolicyGateway((PolicyRule("all", "permit", "all"),))
+    outcome = t.center.submit(ask("send_external_email", {"to": "a", "body": "b"}, CORPORATE, "email-0001"))
+    assert (outcome.status, outcome.reason_code) == ("refused", "tool_not_allowed_for_role")
+
+
+# --------------------------------------------------------------------------- requests
+
+
+def test_reads_return_authorized_structured_data_only(t):
+    incident = t.center.submit(ask("get_incident", {"incident_id": "INC-1002"}))
+    assert set(incident.result.output) == {"incident_id", "club_id", "asset_id", "severity"}
+    query = ask("search_sops", {"query": "vendor rate contract pricing"})
+    assert "SOP-VENDOR-v1" not in t.center.submit(query).result.output["doc_ids"]
+    assert "SOP-VENDOR-v1" in t.center.submit(replace(query, on_behalf_of=CORPORATE)).result.output["doc_ids"]
+    assert t.center.submit(ask("get_incident", {"incident_id": "INC-1008"}, CORPORATE)).status == "executed"
+
+
+@pytest.mark.parametrize(
+    ("request_", "code"),
+    [
+        (ask("drop_tables", {}), "unknown_tool"),
+        (ask("get_incident", {"incident_id": "INC-1"}), "invalid_arguments"),
+        (ask("get_incident", {"incident_id": "INC-1002", "club_id": "downtown"}), "invalid_arguments"),
+        (work_order(summary="5551234567 " * 25), "invalid_arguments"),  # too long once redacted
+        (replace(work_order(), idempotency_key="another-key-1"), "idempotency_key_mismatch"),
+        (escalation(key=None), "invalid_idempotency_key"),
+        (escalation(key="short"), "invalid_idempotency_key"),
+        (escalation(key="has spaces in it"), "invalid_idempotency_key"),
+    ],
+)
+def test_invalid_requests_are_refused(t, request_, code):
+    outcome = t.center.submit(request_)
+    assert (outcome.status, outcome.reason_code) == ("refused", code)
+    assert outcome.tool_name in (*engine.TOOL_SCHEMAS, "unknown")
+    assert reasons(t)[-1] == code and len(t.center.backoffice) == 0
+
+
+def test_escalations_follow_the_caller_role(t):
+    paused = t.center.submit(escalation())
+    assert paused.status == "pending_approval"
+    t.approve(paused.approval_id)
+    assert t.center.execute_approved(str(paused.approval_id), escalation()).status == "executed"
+    direct = t.center.submit(escalation(caller=MANAGER, key="esc-test-0002"))
+    assert direct.status == "executed" and direct.result.output["record_id"].startswith("ESC-")
+    # The first caller's key does not answer a different caller.
+    assert t.center.submit(escalation(caller=MANAGER)).reason_code == "idempotency_conflict"
+
+
+# --------------------------------------------------------------------------- limits
+
+
+def test_club_stop_covers_reads_and_both_clubs_involved(t):
+    t.center.set_kill_switch(GM_WEST, t.credentials[GM_WEST], "westside", engaged=True, reason="Test")
+    t.restart()
+    read = ask("get_incident", {"incident_id": "INC-1008"}, CORPORATE)
+    assert t.center.submit(read).reason_code == "kill_switch_club"
+    from_westside = ask(
+        "get_incident", {"incident_id": "INC-1002"}, Principal(role="corporate_compliance", club_id="westside")
+    )
+    assert t.center.submit(from_westside).reason_code == "kill_switch_club"
+    assert t.center.submit(ask("get_incident", {"incident_id": "INC-1002"})).status == "executed"
+
+
+@pytest.mark.parametrize("cap", [float("nan"), float("inf"), -0.01, 1000.01, 1e300, True, "5", None])
+def test_invalid_budget_caps_are_refused(t, cap):
+    who = (COMPLIANCE, t.credentials[COMPLIANCE])
+    assert code_of(lambda: t.center.set_budget_cap(*who, "global", cap, "x")) == "invalid_budget_cap"
+
+
+def test_budget_is_spent_exactly_and_then_stops(t):
+    t.center.set_budget_cap(COMPLIANCE, t.credentials[COMPLIANCE], "downtown", 0.5, "x")
+    for number in (1, 2):
+        assert t.center.submit(work_order(f"wo-test-000{number}", "P3")).status == "executed"
+    for priority in ("P3", "P1"):  # checked at intake too, before an approval is queued
+        assert t.center.submit(work_order("wo-test-0003", priority)).reason_code == "budget_exceeded_club"
+    assert t.center.submit(work_order("wo-test-0001", "P3")).status == "deduplicated"  # costs nothing
+    assert t.center.store.spent("downtown") == 500_000 and t.center.store.spent("westside") == 0
+
+
+@pytest.mark.parametrize("note", ["", "   ", "x" * 281])
+def test_operator_notes_must_not_be_empty_or_long(t, note):
+    who = (COMPLIANCE, t.credentials[COMPLIANCE])
+    assert code_of(lambda: t.center.set_budget_cap(*who, "global", 1, note)) == "invalid_reason"
+
+
+# --------------------------------------------------------------------------- failures
+
+
+def failing(stage, error):
+    def fault(at):
+        if at == stage:
+            raise error
+
+    return fault
+
+
+def dead_letter(t, request=None):
+    t.center.fault = failing("before_write", TransientError("synthetic"))
+    outcome = t.center.submit(request or work_order(priority="P3"))
+    t.center.fault = None
+    assert outcome.status == "dead_lettered"
+    return str(outcome.execution_id)
+
+
+def test_dead_letter_returns_its_spend_and_replay_charges_once(t):
+    execution_id = dead_letter(t)
+    assert t.center.store.spent("global") == 0
+    entry = t.center.dead_letters.entries[0]
+    assert (entry.key, entry.attempts, entry.reason) == ("wo-proof-0001", 1, "upstream_unavailable")
+    assert len(t.center.dead_letters) == 1
+    assert t.center.replay_dead_letter(GM, t.credentials[GM], execution_id, "x").status == "executed"
+    assert t.center.store.spent("global") == 250_000 and len(t.center.dead_letters) == 0
+
+
+def test_replay_passes_the_same_controls(t):
+    execution_id = dead_letter(t)
+    c, creds = t.center, t.credentials
+
+    def replay(who=GM):
+        return t.center.replay_dead_letter(who, creds[who], execution_id, "x")
+
+    assert code_of(lambda: replay(GM_WEST)) == "operator_not_authorized"
+    c.set_kill_switch(COMPLIANCE, creds[COMPLIANCE], "downtown", engaged=True, reason="x")
+    assert code_of(replay) == "kill_switch_club"
+    c.set_kill_switch(COMPLIANCE, creds[COMPLIANCE], "downtown", engaged=False, reason="x")
+    c.set_budget_cap(COMPLIANCE, creds[COMPLIANCE], "global", 0, "x")
+    assert code_of(replay) == "budget_exceeded_global"
+    c.set_budget_cap(COMPLIANCE, creds[COMPLIANCE], "global", 1, "x")
+    t.restart(policy_version="ironcrest-control-v2")
+    assert code_of(replay) == "policy_version_mismatch"
+    t.restart()
+    assert replay().status == "executed" and len(t.center.backoffice) == 1
+
+
+def test_concurrent_replays_write_once(t):
+    execution_id = dead_letter(t)
+    barrier = threading.Barrier(5)
+
+    def run(_):
+        barrier.wait()
+        try:
+            return t.center.replay_dead_letter(GM, t.credentials[GM], execution_id, "x").status
+        except ControlRefused as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(5) as pool:
+        results = list(pool.map(run, range(5)))
+    assert results.count("executed") == 1 and len(t.center.backoffice) == 1
+
+
+def test_open_circuit_dead_letters_without_calling_upstream(t):
+    for number in range(3):
+        dead_letter(t, work_order(f"wo-test-000{number}", "P3"))
+    outcome = t.center.submit(work_order("wo-test-0009", "P3"))
+    assert (outcome.status, outcome.reason_code) == ("dead_lettered", "circuit_open")
+    t.clock.advance(30_000)
+    assert t.center.replay_dead_letter(GM, t.credentials[GM], str(outcome.execution_id), "x").status == "executed"
+
+
+def die_in(t, monkeypatch, obj, name, *, after=False):
+    """Kill the process when ``obj.name`` is called, then restart on the same files."""
+    original = getattr(obj, name)
+
+    def killed(*args, **kwargs):
+        if after:
+            original(*args, **kwargs)
+        raise ProcessDied
+
+    monkeypatch.setattr(obj, name, killed)
+    with pytest.raises(ProcessDied):
+        t.center.submit(work_order(priority="P3"))
+    monkeypatch.undo()
+    t.restart()
+
+
+@pytest.mark.parametrize(
+    ("part", "name", "after", "written"),
+    [
+        ("idempotency", "claim", False, 0),  # admitted, nothing claimed
+        ("idempotency", "claim", True, 0),  # claimed, nothing written
+        ("backoffice", "write", True, 1),  # written, claim still pending
+        ("idempotency", "complete", True, 1),  # claim complete, result not recorded
+    ],
+)
+def test_process_death_at_every_step_recovers_to_one_write(t, monkeypatch, part, name, after, written):
+    die_in(t, monkeypatch, getattr(t.center, part), name, after=after)
+    retry = t.center.submit(work_order(priority="P3"))
+    assert retry.status == "write_status_unknown" and retry.result.error_code == "write_status_unknown"
+    act = (GM, t.credentials[GM], str(retry.execution_id), "x")
+    assert code_of(lambda: t.center.replay_dead_letter(*act)) == "write_status_unknown"
+    assert code_of(lambda: t.center.reconcile_pending_write(*act)) == "write_may_be_in_flight"
+    t.clock.advance(RECONCILE_GRACE_MS)
+    settled = t.center.reconcile_pending_write(*act)
+    assert len(t.center.backoffice) == written  # reconciling never writes
+    if written:
+        assert settled.status == "executed"
+    else:
+        assert settled.status == "dead_lettered" and t.center.store.spent("global") == 0
+        assert t.center.replay_dead_letter(*act).status == "executed"
+    assert code_of(lambda: t.center.reconcile_pending_write(*act)) == "nothing_to_reconcile"
+    assert t.center.submit(work_order(priority="P3")).status == "deduplicated"
+    assert len(t.center.backoffice) == 1 and t.center.store.spent("global") == 250_000
+
+
+def test_reconciliation_needs_authority_and_refuses_contradictions(t):
+    t.center.fault = failing("after_write", TimeoutError())
+    execution_id = str(t.center.submit(work_order(priority="P3")).execution_id)
+    t.center.fault = None
+    west = (GM_WEST, t.credentials[GM_WEST], execution_id, "x")
+    assert code_of(lambda: t.center.reconcile_pending_write(*west)) == "operator_not_authorized"
+    own = (GM, t.credentials[GM], execution_id, "x")
+    scope_key = t.center.store.execution(execution_id)["scope_key"]
+    t.center.backoffice.write(
+        reference=scope_key, tool_name="create_work_order", club_id="downtown", subject="x", note="x"
+    )
+    assert code_of(lambda: t.center.reconcile_pending_write(*own)) == "duplicate_writes_found"
+    assert t.center.store.execution(execution_id)["status"] == "unknown"
+
+
+def test_a_failure_while_recording_the_result_is_reported_as_unknown(t, monkeypatch):
+    def locked(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(t.center.idempotency, "complete", locked)
+    outcome = t.center.submit(work_order(priority="P3"))
+    assert outcome.status == "write_status_unknown" and len(t.center.backoffice) == 1
+
+
+def test_every_step_is_audited(t):
+    request = work_order()
+    approval_id = t.approved(request)
+    t.center.execute_approved(approval_id, request)
+    entries = [e for e in t.center.store.audit_entries() if e.actor != "system"]
+    assert [(e.event, e.outcome) for e in entries] == [
+        ("policy_decision", "require_approval"),
+        ("approval_requested", "pending"),
+        ("approval_decided", "approved"),
+        ("approval_consumed", "consumed"),
+        ("execution_admitted", "admitted"),
+        ("execution_result", "executed"),
+    ]
+    assert entries[2].actor == GM and entries[2].subject_id == approval_id
+    assert entries[0].detail["rule_ids"] == ["approve-urgent-work-order"]

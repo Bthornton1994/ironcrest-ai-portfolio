@@ -8,7 +8,7 @@ structured ``ToolCallResult`` errors, never as free text.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -110,10 +110,15 @@ class ToolRouter:
     A request whose self-asserted role differs from the principal is rejected with
     ``principal_mismatch`` before the allowlist or schema is consulted. Handlers receive the
     principal so they can enforce club scope on the records they touch.
+
+    ``allowlist`` is for a host that puts the policy gateway in front of the router.
     """
 
-    def __init__(self, handlers: dict[str, Handler]):
+    def __init__(
+        self, handlers: dict[str, Handler], allowlist: Mapping[Role, frozenset[str]] = ROLE_ALLOWLIST
+    ):
         self._handlers = handlers
+        self._allowlist = allowlist
 
     def validate(
         self, principal: Principal, request: ToolCallRequest
@@ -133,7 +138,7 @@ class ToolRouter:
                 error_code="unknown_tool",
                 error_message=f"Tool '{request.tool_name}' is not registered.",
             )
-        if request.tool_name not in ROLE_ALLOWLIST[principal.role]:
+        if request.tool_name not in self._allowlist[principal.role]:
             return None, ToolCallResult(
                 tool_name=request.tool_name,
                 ok=False,

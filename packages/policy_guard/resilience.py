@@ -56,6 +56,13 @@ class Clock:
         time.sleep(ms / 1000.0)
 
 
+class WallClock(Clock):
+    """Time since the epoch. Needed for a deadline that is stored: ``Clock`` restarts at boot."""
+
+    def now_ms(self) -> float:
+        return time.time() * 1000.0
+
+
 class SimClock(Clock):
     def __init__(self, start_ms: float = 0.0):
         self._now = start_ms
@@ -256,6 +263,23 @@ class SqliteIdempotencyStore:
         if inserted:
             return IdempotencyClaim("claimed", token=token)
         return _existing_claim(row[0], fingerprint, row[1], json.loads(row[2]) if row[2] else None)
+
+    def peek(self, key: str, fingerprint: str) -> IdempotencyClaim | None:
+        """The existing claim for ``key`` without taking one, or ``None``.
+
+        A pending claim comes with its token, so that an operator who has established what
+        happened can ``complete`` or ``release`` a claim whose holder died.
+        """
+        with self._lock:
+            row = self._db.execute(
+                "SELECT request_fingerprint, status, result_json, claim_token FROM idempotency"
+                " WHERE idempotency_key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        claim = _existing_claim(row[0], fingerprint, row[1], json.loads(row[2]) if row[2] else None)
+        return IdempotencyClaim("pending", token=row[3]) if claim.status == "pending" else claim
 
     def complete(self, key: str, token: str, result: Any) -> None:
         if not self.enabled:

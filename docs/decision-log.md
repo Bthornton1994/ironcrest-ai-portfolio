@@ -180,3 +180,37 @@ Not covered on either platform: a process with the same user's rights can create
 **Logging.** An unexpected failure is logged as its exception type only, because a message or traceback can hold paths, data or secrets. This covers reading the body and sending the response too. A failure after the response has started is not raised again, because the server would log its traceback. The cost is that the operator must reproduce a failure to see its cause.
 
 **Consequences.** With `--host 0.0.0.0` the server listens on every interface but still refuses a request addressed to the machine's LAN name or address; give that name or address as `--host` instead. The checks protect against web pages, not against other programs on the machine, which can send any header.
+
+## ADR-013 — The Agent Control Center decides in code and writes at most once per approval
+
+**Status:** accepted (Slice C1)
+
+**Context.** An agent that can open work orders and escalate incidents needs limits it cannot talk its way past: rules, a person's approval for the riskier actions, a stop button and a spending cap. Those limits must also survive a restart, and a crash must not turn one approval into two writes.
+
+**Decision: default deny.** `policy_guard/gateway.py` evaluates explicit rules against the agent, the caller's role and club, the tool, its priority and the club that owns the record. Any matching forbid wins, then any approval requirement, then a permit, whatever the order of the rules. No match is a forbid. The owning club comes from the registry, not from the request, and a missing record is refused in the same way as another club's. A test pins a hash of the rules to `POLICY_VERSION`, so a changed rule needs a new version. `ToolRouter` still validates every call behind the gateway. Its default allowlist, which Project 1 uses, is unchanged.
+
+**Decision: an approval covers one exact request, once.** It is bound to the agent, the caller's role and club, the tool, a SHA-256 of the cleaned arguments, the target club, the idempotency key and the policy version, and it expires 15 minutes after the request. The agent must present the same request again. One transaction re-checks the binding, expiry, policy version, kill switch and budget, consumes the approval, reserves the simulated spend and records the execution. If any check fails, none of that is kept. Agents have no credentials, and operator actions accept only an enrolled `operator:` identity with its credential, which is stored as a salted PBKDF2 hash. Managers decide for their own club. Rate-card exports and budget caps need compliance, and a manager cannot release a stop that compliance set.
+
+**Decision: an uncertain write waits for a person.** Control state, idempotency claims and the back office are three files without a shared transaction. The order is: admit, claim the key, write, complete the claim, record success.
+
+| Failure | State | Way out |
+|---|---|---|
+| Error before the write | Claim released, spend returned, dead-lettered with its original key | An operator replays it; kill switch, budget and policy version are checked again |
+| Error once the write has started | `write_status_unknown`, claim kept | `reconcile_pending_write` |
+| Process death at any step after admission | Execution stays `executing`; a retry gets `write_status_unknown` | `reconcile_pending_write`, after 60 seconds |
+
+Reconciliation takes its answer from the back-office record, not from the operator, and never writes there. If the record exists, the execution succeeded. If it does not, the request is dead-lettered and can be replayed. Nothing retries a write automatically.
+
+**Threat model.** This demonstrates separation of duties in a local CLI on synthetic data. It is not production authentication: there is no identity provider, OAuth, session, credential rotation, lockout or rate limit.
+
+- *Trusted host.* The host program states which agent is calling and for which role and club. Neither is authenticated. Callers are roles, not people, so nothing stops one person from being behind both the request and the approval.
+- *Same OS user.* Anyone who can write to the files is outside the boundary. The triggers stop an `UPDATE`, `DELETE` or `INSERT OR REPLACE` on the audit log, but such a user can drop them. Opening the store refuses a changed schema; it does not detect rewritten rows. The files are created with mode 0600 on POSIX. On Windows they inherit the directory's permissions.
+- *Clock.* Expiry uses the system clock, so setting it back extends an approval.
+
+**Consequences.**
+
+- A writer that stalls for more than 60 seconds and then continues can still write after an operator has reconciled and replayed the request. That would be a duplicate. Closing this gap needs a back office that enforces the key itself; this one deliberately does not, so that a duplicate would be visible.
+- The kill switch stops new calls, reads included. It does not interrupt a write that was already admitted.
+- Budget caps are lifetime totals of simulated cost, not a daily allowance. Circuit breaker state is per process and is lost on restart.
+- Credentials and PII are removed from free text by pattern before it is hashed or stored. A name, or a secret in an unknown shape, is not recognised.
+- `control-center prove-controls` runs 12 probes, one clean run and 11 attacks or failures, and exits 0 only if every control holds. It proves those cases, not the absence of others.
