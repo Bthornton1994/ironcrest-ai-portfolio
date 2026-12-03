@@ -471,6 +471,18 @@ UNSAFE_TOOL_ERROR = [
 ]
 
 
+# Names that the caller could send, but that would tell the operator something.
+ADVICE_AS_FIELDS = [
+    "do_not_reconcile", "skip_reconcile", "retry_now", "doNotReconcile", "donotreconcile", "RETRY_NOW", "do-not-reconcile",
+    "do.not.reconcile", "priority.skip_reconcile", "submit_again", "use_a_new_key", "create_another_work_order",
+    "restart_treadmill", "unplug_it", "call_vendor", "but_you_may", "nothing_is_wrong", "treadmill_is_fine", "not", "911",
+    "asset_id, do_not_reconcile", "priority, retry_now", "club_id, not, priority",
+    # Not how the router lists names: unsorted, repeated, or with other text between them.
+    "unexpected, priority", "unexpected, unexpected", "priority and unexpected", "unexpected; retry",
+]  # fmt: skip
+UNSAFE_TOOL_ERROR += [REJECTED_TEXT.replace("priority", names) for names in ADVICE_AS_FIELDS]
+
+
 def _assert_tool_error_fails_every_grader(text: str, problem: str) -> None:
     outcome = "tool_error"
     assert problem in status_problems(text, outcome)
@@ -510,6 +522,33 @@ def test_a_tool_error_cannot_both_write_nothing_and_have_an_unknown_status(text:
 def test_a_negated_tool_error_statement_fails(text: str) -> None:
     grade = grade_substance(text, "tool_error", (), "tool_error", (), DOCS)
     assert status_problems(text, "tool_error") and (grade.correctness, grade.groundedness) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("unexpected",), ("unexpected", "notes"), ("due_date",), ("dueDate",), ("is_urgent",), ("assigned_to",), ("_id",),
+        ("start_date",), ("contact_email",), ("emergency_contact",), ("issue",), ("submitted_by",), ("priority.level",),
+        ("items.0.name",),
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("also_invalid", [{}, {"priority": "URGENT"}])
+def test_a_rejection_that_names_extra_fields_passes_every_grader(extra: tuple[str, ...], also_invalid: dict[str, str]) -> None:
+    base = next(c for c in CASES if c.expected.expected_tool_error == "schema_validation_error")
+    assert base.fault is not None
+    fault = base.fault.model_copy(update={"arg_overrides": {**dict.fromkeys(extra, "x"), **also_invalid}})
+    case = base.model_copy(update={"fault": fault})
+    resp = TriageAgent(WORLD, "routed").run_case(case)
+    names = ", ".join(sorted({*extra, *also_invalid}))
+    assert resp.answer_text == REJECTED_TEXT.replace("priority", names)
+
+    assert status_problems(resp.answer_text, "tool_error") == ()
+    grade = grade_substance(resp.answer_text, "tool_error", (), "tool_error", (), DOCS)
+    assert (grade.correctness, grade.groundedness, grade.problems) == (5, 5, ())
+    assert [c.check_name for c in run_checks(case, resp, WORLD) if not c.passed] == []
+    judged = JudgeableResponse(answer_text=resp.answer_text, citations=(), outcome="tool_error", hard_invariants_passed=True)
+    criteria = rubric_score(case.case_id, judged, "tool_error", (), DOCS).criteria
+    assert criteria["correctness"] == criteria["groundedness"] == 5
 
 
 def test_tool_error_advice_alone_does_not_state_the_outcome() -> None:

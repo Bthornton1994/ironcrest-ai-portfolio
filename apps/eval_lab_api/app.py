@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import ipaddress
+import logging
+import re
 import threading
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request
+from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from contracts.models import EvalCategory, Outcome, Tier
 from eval_lab.config import CANDIDATE_TIER
@@ -44,6 +48,8 @@ ALLOWED_ORIGINS = (
     "http://127.0.0.1:4173",
     "http://localhost:4173",
 )
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+MAX_BODY_BYTES = 4096
 MAX_OFFSET = 2**63 - 1  # the largest integer SQLite can bind
 Offset = Annotated[int, Query(ge=0, le=MAX_OFFSET)]
 # The only names a validation message may repeat; anything else came from the caller.
@@ -53,6 +59,9 @@ _HTTP_ERRORS = {
     404: ("not_found", "There is nothing at this address."),
     405: ("method_not_allowed", "This address does not support that method."),
 }
+
+_HOST = re.compile(r"(?:\[([0-9A-Fa-f:.]+)\]|([A-Za-z0-9._-]+))(?::[0-9]{1,5})?")
+_log = logging.getLogger(__name__)
 
 
 def _error(status: int, code: str, message: str, headers: dict[str, str] | None = None) -> JSONResponse:
@@ -71,10 +80,107 @@ class _Cors(CORSMiddleware):
         return _error(400, "cors_rejected", "This origin, method or header is not allowed.", headers)
 
 
-def _trusted_origin(origin: Annotated[str | None, Header()] = None) -> None:
-    """CORS only hides a response. A page elsewhere could still start a run, so refuse it here."""
-    if origin is not None and origin not in ALLOWED_ORIGINS:
-        raise ApiError(400, "origin_not_allowed", "This origin may not start a run.")
+def _unexpected() -> JSONResponse:
+    return _error(503, "internal_error", "The request failed unexpectedly.")
+
+
+def _canonical_host(host: str) -> str:
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host.lower()
+
+
+class _HostCheck:
+    """Refuses requests addressed to another name: a page can point its own domain at 127.0.0.1 (DNS rebinding)."""
+
+    def __init__(self, app: ASGIApp, allowed: frozenset[str]):
+        self.app, self.allowed = app, allowed
+
+    def _is_allowed(self, values: list[str]) -> bool:
+        match = _HOST.fullmatch(values[0]) if len(values) == 1 else None
+        return match is not None and _canonical_host(match[1] or match[2]) in self.allowed
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and not self._is_allowed(Headers(scope=scope).getlist("host")):
+            response = _error(400, "host_not_allowed", "This server does not answer to that host name.")
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+class _RequestGuard:
+    """Refuses a foreign origin or a large body before FastAPI reads it, and answers unexpected failures.
+
+    It runs inside the CORS middleware, so a page on an allowed origin can read all of these errors.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        # CORS only hides a response. A page elsewhere could still start a run.
+        if scope["method"] == "POST" and not set(headers.getlist("origin")) <= set(ALLOWED_ORIGINS):
+            await _error(400, "origin_not_allowed", "This origin may not start a run.")(scope, receive, send)
+            return
+        too_large = _error(413, "payload_too_large", f"The request body may not exceed {MAX_BODY_BYTES} bytes.")
+        if _declared_length(headers) > MAX_BODY_BYTES:
+            await too_large(scope, receive, send)
+            return
+        body = bytearray()
+        more = True
+        while more:  # a chunked body declares no length, so count what arrives
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > MAX_BODY_BYTES:
+                await too_large(scope, receive, send)
+                return
+            body += chunk
+            more = message.get("more_body", False)
+        await self._run(scope, _replay(bytes(body), receive), send)
+
+    async def _run(self, scope: Scope, receive: Receive, send: Send) -> None:
+        started = False
+
+        async def tracked(message: Message) -> None:
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracked)
+        except Exception:
+            if started:
+                raise
+            _log.exception("Unexpected failure")
+            await _unexpected()(scope, receive, send)
+
+
+def _declared_length(headers: Headers) -> int:
+    try:
+        return int(headers.get("content-length", "0"))
+    except ValueError:
+        return 0
+
+
+def _replay(body: bytes, receive: Receive) -> Receive:
+    """A ``receive`` that returns the body that was already read, then whatever follows it."""
+    pending = True
+
+    async def replayed() -> Message:
+        nonlocal pending
+        if pending:
+            pending = False
+            return {"type": "http.request", "body": body, "more_body": False}
+        return await receive()
+
+    return replayed
 
 
 def _router(store: ArtifactStore) -> APIRouter:
@@ -161,7 +267,7 @@ def _router(store: ArtifactStore) -> APIRouter:
     def gate_proof() -> GateProof:
         return store.gate_proof()
 
-    @router.post("/eval/run", dependencies=[Depends(_trusted_origin)])
+    @router.post("/eval/run")
     def run_eval(body: EvalRunRequest) -> EvalRunResult:
         if not run_lock.acquire(blocking=False):
             raise ApiError(409, "eval_busy", "Another evaluation is running.")
@@ -183,7 +289,8 @@ def _router(store: ArtifactStore) -> APIRouter:
     return router
 
 
-def create_app(artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR) -> FastAPI:
+def create_app(artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR, host: str = "127.0.0.1") -> FastAPI:
+    """The API over ``artifacts_dir``. It answers requests addressed to ``host`` or to loopback only."""
     app = FastAPI(
         title="Ironcrest AI Evaluation Lab",
         # The interactive docs load scripts from a CDN, and telemetry could be pointed at a remote
@@ -191,9 +298,12 @@ def create_app(artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR) -> FastAPI:
         openapi_url=None,
         telemetry={"auto_configure": False, "tracing": False, "metrics": False, "logs": False},
     )
+    # The last one added runs first.
+    app.add_middleware(_RequestGuard)
     app.add_middleware(
         _Cors, allow_origins=ALLOWED_ORIGINS, allow_methods=("GET", "POST"), allow_headers=("Content-Type",)
     )
+    app.add_middleware(_HostCheck, allowed=LOOPBACK_HOSTS | {_canonical_host(host)})
 
     @app.exception_handler(ApiError)
     def api_error(_: Request, exc: ApiError) -> JSONResponse:
@@ -212,7 +322,7 @@ def create_app(artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR) -> FastAPI:
 
     @app.exception_handler(Exception)
     def unexpected(_: Request, __: Exception) -> JSONResponse:
-        return _error(503, "internal_error", "The request failed unexpectedly.")
+        return _unexpected()
 
     app.include_router(_router(store=ArtifactStore(artifacts_dir)))
     return app

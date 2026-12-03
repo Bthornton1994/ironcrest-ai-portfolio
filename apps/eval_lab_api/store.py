@@ -153,7 +153,11 @@ class ArtifactStore:
     # -------------------------------------------------------------------- runs
 
     def new_run_dir(self) -> Path:
-        """A fresh directory directly under ``<root>/api-runs``, which must not be a link elsewhere."""
+        """A fresh directory directly under ``<root>/api-runs``; neither may be a link elsewhere.
+
+        The checks and the later writes go by path, so they do not stop someone who can already write to
+        the artifacts directory from swapping it in between. That person could edit the baseline directly.
+        """
         parent = self.root / RUNS_DIR
         try:
             parent.mkdir(parents=True, exist_ok=True)
@@ -161,6 +165,8 @@ class ArtifactStore:
                 raise OSError("api-runs is a link")
             path = parent / f"run-{secrets.token_hex(8)}"
             path.mkdir()
+            if path.resolve(strict=True) != path:
+                raise OSError("the run directory is not where it was created")
             return path
         except OSError:
             raise ApiError(503, "storage_unavailable", "The run directory cannot be created.") from None

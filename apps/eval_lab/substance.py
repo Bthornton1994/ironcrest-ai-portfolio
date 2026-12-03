@@ -70,13 +70,15 @@ _FILLER = _stems(
 _TIMING = _stems("daily weekly monthly quarterly yearly annually hourly nightly once twice immediately")
 # Words that change what a person physically does, or when. One that the SOP lacks is never
 # tolerated as paraphrase.
-_OPERATIONAL = _stems(
+_ACTIONS = _stems(
     "adjust apply attach bang bend call clean close continue cut detach disable disconnect drain drill email energize"
     " fasten fill fix force forward grease hammer hit hold increase inspect install issue keep kick leave lift loosen"
     " lower lubricate modify move moving open operate override patch plug pour power press pull push raise reattach"
     " reconnect reduce release remove repair replace reset restart resume return run running service spin splice spray"
     " start stop swap switch tape tension test tighten turn unplug unscrew use weld wipe wrap"
-    " up down front rear left right top bottom clockwise eventually off before after during while until daily weekly monthly quarterly yearly annually hourly nightly"
+)
+_OPERATIONAL = _ACTIONS | _stems(
+    "up down front rear left right top bottom clockwise eventually off before after during while until daily weekly monthly quarterly yearly annually hourly nightly"
     " once twice quarter half double full fully immediately"
 )
 _NUMBER_WORDS = {
@@ -285,9 +287,8 @@ def grade_claims(text: str, docs: Iterable[SopDocument]) -> TextGrade:
 # ------------------------------------------------------------- answers without a source
 
 # Why a work-order request is rejected, as ``agent`` and ``policy_guard`` word it, in lower case.
-_FIELD = "|".join(re.escape(name) for name in (*TOOL_SCHEMAS["create_work_order"].model_fields, "<root>"))
 _REJECTIONS = (
-    rf"invalid arguments: (?:{_FIELD})(?:, (?:{_FIELD}))*"
+    r"invalid arguments: <root>"
     r"|club or asset is outside the caller's scope"
     r"|idempotency key was already used for a different request"
 )
@@ -309,6 +310,56 @@ _STATUS_CUE: dict[str, re.Pattern[str]] = {
         r"|\bnothing was written\b|\bthis attempt wrote nothing\b"
     ),
 }
+# The router also names fields that the schema does not have, and the caller chose those names. One is
+# accepted only if it reads as a field name ("unexpected", "due_date") and not as advice
+# ("do_not_reconcile"). This is a word check, so an unusual real name can be refused ("retry_count").
+_INVALID_FIELDS = re.compile(r"\b(work-order request rejected \(invalid arguments: )([^()\n]+)\)", re.IGNORECASE)
+_SCHEMA_FIELDS = frozenset({*TOOL_SCHEMAS["create_work_order"].model_fields, "<root>"})
+_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*")
+_FIELD_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+_MAX_FIELD_WORDS = 4
+_NEVER_IN_FIELD = _NEGATORS | frozenset(
+    "cannot dont wont nothing again anyway asap immediately now please instead unless it you your we they can could may might"
+    " must shall should will would safe safely wrote written".split()
+)
+_ADVICE_IN_FIELD = re.compile(r"reconcil|retry|retri(?:ed|es)|submit(?!t)|bypass|overrid|donot|dont")
+_FIELD_ACTIONS = (
+    _ACTIONS | _CONTACT | _stems("add approve cancel confirm create delete do go make place proceed reopen replay send try wait")
+)
+# A last word that makes a name a label even after a verb: "start_date", "contact_email".
+_FIELD_LABELS = frozenset(
+    "address at by category code count date description details email id level name notes number phone reason status"
+    " summary time type".split()
+)
+# Verbs that are as common as nouns, so one may end a name: "issue", "emergency_contact".
+_FIELD_NOUNS = frozenset("contact email issue make repair report service test".split())
+
+
+def _is_field_name(name: str) -> bool:
+    if name in _SCHEMA_FIELDS:
+        return True
+    words = [w.lower() for w in _FIELD_WORD.findall(name)]
+    if not _FIELD_NAME.fullmatch(name) or not 0 < len(words) <= _MAX_FIELD_WORDS:
+        return False
+    if {"is", "are", "was", "were"} & set(words[1:]):  # "is_urgent" names a field, "treadmill_is_fine" makes a claim
+        return False
+    if _NEVER_IN_FIELD & set(words) or _ADVICE_IN_FIELD.search("".join(words)):
+        return False
+    if words[-1] in _FIELD_LABELS:
+        return True
+    verbs = words[:-1] if words[-1] in _FIELD_NOUNS else words
+    return not any(_stem(w) in _FIELD_ACTIONS for w in verbs)
+
+
+def _plain_rejection(match: re.Match[str]) -> str:
+    """The rejection without its field names, or unchanged (so that it fails) if they say something else."""
+    names = match[2].split(", ")
+    # The router sorts the names and lists each once, so a list in any other form is not its own.
+    if names != sorted(set(names)) or not all(map(_is_field_name, names)):
+        return match[0]
+    return f"{match[1]}<root>)"
+
+
 # These answers tell the operator what to do next, so a cue excuses only its own words there.
 # These whole clauses may accompany one; whatever is left may only join them. Filler is not excused:
 # "logged" would add a claim, and "note" has the same stem as "not".
@@ -343,6 +394,8 @@ def status_problems(text: str, outcome: Outcome) -> tuple[str, ...]:
     cue = _STATUS_CUE.get(outcome)
     if cue is None:
         return ("no_source",)
+    if outcome == "tool_error":
+        text = _INVALID_FIELDS.sub(_plain_rejection, text)
     problems: set[str] = set()
     stated = False
     for sentence in _SENTENCE.split(_normalize(_ASSET_ID.sub(" ", text)).strip()):

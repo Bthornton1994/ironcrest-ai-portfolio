@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -19,7 +21,7 @@ from fastapi.testclient import TestClient
 from eval_lab import cli, runner
 from eval_lab_api import app as app_module
 from eval_lab_api import server
-from eval_lab_api.app import ALLOWED_ORIGINS, DEFAULT_ARTIFACTS_DIR, create_app
+from eval_lab_api.app import ALLOWED_ORIGINS, DEFAULT_ARTIFACTS_DIR, MAX_BODY_BYTES, create_app
 from eval_lab_api.models import CaseItem, SeededDefectName
 from eval_lab_api.store import ApiError, ArtifactStore
 
@@ -29,6 +31,10 @@ PROVENANCE = {
 }  # fmt: skip
 TIERS = ["cheap", "mid", "frontier", "routed"]
 API = "/api/v1"
+
+
+def _client(root: Path, **kwargs: Any) -> TestClient:
+    return TestClient(create_app(root, **kwargs), base_url="http://127.0.0.1:8000")
 
 
 @pytest.fixture(scope="module")
@@ -44,7 +50,7 @@ def artifacts(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
 
 @pytest.fixture(scope="module")
 def client(artifacts: Path) -> TestClient:
-    return TestClient(create_app(artifacts))
+    return _client(artifacts)
 
 
 @pytest.fixture
@@ -163,7 +169,7 @@ def test_a_run_without_a_success_has_no_cost_per_success(copy: Path) -> None:
     with db:
         db.execute("UPDATE outcomes SET success = 0")
     db.close()
-    runs = _get(TestClient(create_app(copy)), "/runs")["runs"]
+    runs = _get(_client(copy), "/runs")["runs"]
     assert {(r["success_count"], r["cost_per_successful_outcome_usd"]) for r in runs} == {(0, None)}
 
 
@@ -243,7 +249,7 @@ DATA_LABELS = ["baseline", "baseline", "baseline", "gate_proof", "ledger", "ledg
 
 def test_missing_artifacts_are_reported_as_unavailable(tmp_path: Path) -> None:
     root = tmp_path / "artifacts"
-    client = TestClient(create_app(root))
+    client = _client(root)
     health = _get(client, "/health")
     assert health["provenance"] is None
     assert not (health["baseline_ready"] or health["gate_proof_ready"] or health["ledger_ready"])
@@ -256,22 +262,42 @@ def test_damaged_artifacts_are_reported_as_invalid(copy: Path) -> None:
     (copy / "e1-baseline" / "results.json").write_bytes(b'{"synthetic": false}')
     (copy / "e1-baseline" / runner.LEDGER_FILE).write_bytes(b"not a database" * 100)
     (copy / "e1-gate-proof" / "gate_proof.json").write_bytes(b"{")
-    client = TestClient(create_app(copy))
+    client = _client(copy)
     assert _get(client, "/health")["ledger_ready"] is False
     for path, label in zip(DATA_PATHS, DATA_LABELS, strict=True):
         _assert_error(client.get(API + path), 503, f"{label}_invalid")
 
 
-def test_an_unexpected_failure_leaks_nothing(copy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("origin", [None, *ALLOWED_ORIGINS])
+def test_an_unexpected_failure_leaks_nothing_and_keeps_its_cors_headers(
+    copy: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, origin: str | None
+) -> None:
     def explode(*_: object, **__: object) -> None:
         raise RuntimeError("secret detail")
 
     monkeypatch.setattr(app_module, "write_artifacts", explode)
-    client = TestClient(create_app(copy), raise_server_exceptions=False)
+    client = _client(copy)
     for _ in range(2):  # the second call also shows that the lock was released
-        response = client.post(f"{API}/eval/run", json={"defect": None})
+        response = client.post(f"{API}/eval/run", json={"defect": None}, headers={"Origin": origin} if origin else {})
         _assert_error(response, 503, "internal_error")
         assert "secret" not in response.text
+        assert response.headers.get("access-control-allow-origin") == origin
+    assert "secret detail" in caplog.text  # the operator still sees the cause
+
+
+def test_an_unexpected_failure_gives_an_untrusted_origin_no_cors_header(copy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def explode(*_: object) -> None:
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setattr(ArtifactStore, "runs", explode)
+    client = _client(copy)
+    for origin in ("https://evil.example", "null"):
+        response = client.get(f"{API}/runs", headers={"Origin": origin})
+        _assert_error(response, 503, "internal_error")
+        assert "access-control-allow-origin" not in response.headers and "secret" not in response.text
+    allowed = client.get(f"{API}/runs", headers={"Origin": ALLOWED_ORIGINS[0]})
+    _assert_error(allowed, 503, "internal_error")
+    assert allowed.headers["access-control-allow-origin"] == ALLOWED_ORIGINS[0]
 
 
 # ------------------------------------------------------------------ security
@@ -304,12 +330,126 @@ def test_cors_rejects_other_origins(client: TestClient, artifacts: Path, origin:
     assert _files(artifacts) == before
 
 
+def _post_raw(root: Path, headers: dict[str, str], chunks: list[bytes]) -> tuple[int, dict[str, Any], dict[str, str], int]:
+    """POST straight to the ASGI app. Returns status, body, headers and how many chunks the server took."""
+    taken = 0
+    sent: list[Any] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal taken
+        assert taken < len(chunks), "the server read past the end of the body"
+        taken += 1
+        return {"type": "http.request", "body": chunks[taken - 1], "more_body": taken < len(chunks)}
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    path = f"{API}/eval/run"
+    raw = [(k.lower().encode(), v.encode()) for k, v in {"Host": "127.0.0.1:8000", **headers}.items()]
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
+        "raw_path": path.encode(), "root_path": "", "query_string": b"", "headers": raw, "client": None, "server": None,
+    }  # fmt: skip
+    asyncio.run(create_app(root)(scope, receive, send))
+    body = json.loads(b"".join(m.get("body", b"") for m in sent))
+    return sent[0]["status"], body, {k.decode(): v.decode() for k, v in sent[0]["headers"]}, taken
+
+
+JSON_TYPE = {"Content-Type": "application/json"}
+
+
+def test_a_body_that_declares_too_much_is_refused_unread(tmp_path: Path) -> None:
+    headers = {**JSON_TYPE, "Content-Length": str(MAX_BODY_BYTES + 1), "Origin": ALLOWED_ORIGINS[0]}
+    status, body, sent, taken = _post_raw(tmp_path, headers, [b" " * (MAX_BODY_BYTES + 1)])
+    assert (status, body["synthetic"], body["error"]["code"], taken) == (413, True, "payload_too_large", 0)
+    assert sent["access-control-allow-origin"] == ALLOWED_ORIGINS[0]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("declared", [{"Transfer-Encoding": "chunked"}, {"Content-Length": "2"}, {"Content-Length": "many"}])
+def test_a_streamed_body_is_cut_off_at_the_limit(tmp_path: Path, declared: dict[str, str]) -> None:
+    status, body, _, taken = _post_raw(tmp_path, {**JSON_TYPE, **declared}, [b" " * 1024] * 1000)
+    assert (status, body["error"]["code"]) == (413, "payload_too_large")
+    assert taken == MAX_BODY_BYTES // 1024 + 1
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("declared", [{"Transfer-Encoding": "chunked"}, {"Content-Length": str(10**9)}])
+def test_an_untrusted_origin_is_refused_before_its_body_is_read(tmp_path: Path, declared: dict[str, str]) -> None:
+    headers = {**JSON_TYPE, **declared, "Origin": "https://evil.example"}
+    status, body, sent, taken = _post_raw(tmp_path, headers, [b" " * 1024] * 1000)
+    assert (status, body["error"]["code"], taken) == (400, "origin_not_allowed", 0)
+    assert "access-control-allow-origin" not in sent
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_body_of_exactly_the_limit_still_reaches_the_endpoint(copy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+
+    def record(_: Path, defects: Any) -> None:
+        seen.append(defects)
+        raise ApiError(503, "stopped", "Stopped by the test.")
+
+    monkeypatch.setattr(app_module, "write_artifacts", record)
+    content = b'{"defect": "disable_acl"}'.ljust(MAX_BODY_BYTES)
+    client = _client(copy)
+    _assert_error(client.post(f"{API}/eval/run", content=content, headers=JSON_TYPE), 503, "stopped")
+    _assert_error(client.post(f"{API}/eval/run", content=iter([content[:9], content[9:]]), headers=JSON_TYPE), 503, "stopped")
+    assert seen == [("disable_acl",)] * 2
+    _assert_error(client.post(f"{API}/eval/run", content=content + b" ", headers=JSON_TYPE), 413, "payload_too_large")
+    _assert_error(client.post(f"{API}/eval/run", content=iter([content, b" "]), headers=JSON_TYPE), 413, "payload_too_large")
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize(
+    "host", ["127.0.0.1", "127.0.0.1:8000", "localhost", "LocalHost:5173", "[::1]", "[::1]:8000", "[0:0:0:0:0:0:0:1]:8000"]
+)
+def test_loopback_hosts_are_served(client: TestClient, host: str) -> None:
+    assert client.get(f"{API}/health", headers={"Host": host}).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "evil.example", "evil.example:8000", "testserver", "0.0.0.0:8000", "192.168.1.20", "127.0.0.1.evil.example",
+        "localhost.evil.example", "evil.example#localhost", "localhost@evil.example", "localhost:8000:80", "localhost:",
+        "localhost:x", "::1", "[::1", "[localhost]", "localhost, evil.example", "",
+    ],
+)  # fmt: skip
+def test_other_hosts_are_refused(client: TestClient, artifacts: Path, host: str) -> None:
+    before = _files(artifacts)
+    preflight = {"Origin": ALLOWED_ORIGINS[0], "Access-Control-Request-Method": "POST"}
+    for response in (
+        client.get(f"{API}/health", headers={"Host": host}),
+        client.post(f"{API}/eval/run", json={"defect": None}, headers={"Host": host}),
+        client.options(f"{API}/eval/run", headers={"Host": host, **preflight}),
+    ):
+        _assert_error(response, 400, "host_not_allowed")
+        assert "evil" not in response.text
+    assert _files(artifacts) == before
+
+
+def test_two_host_headers_are_refused(client: TestClient) -> None:
+    headers = [("Host", "127.0.0.1"), ("Host", "evil.example")]
+    _assert_error(client.get(f"{API}/health", headers=headers), 400, "host_not_allowed")
+
+
+@pytest.mark.parametrize(
+    ("configured", "header"),
+    [("lab.internal", "Lab.Internal:8000"), ("192.168.1.20", "192.168.1.20:8000"), ("fd00::0:1", "[fd00::1]:8000")],
+)
+def test_a_configured_host_is_served_beside_loopback(artifacts: Path, configured: str, header: str) -> None:
+    client = _client(artifacts, host=configured)
+    for host, status in ((header, 200), ("localhost:8000", 200), ("evil.example", 400)):
+        assert client.get(f"{API}/health", headers={"Host": host}).status_code == status
+
+
 def test_there_are_no_docs_pages_and_telemetry_cannot_be_switched_on(
     artifacts: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
-    with TestClient(create_app(artifacts)) as client:  # runs the startup that would add exporters
+    with _client(artifacts) as client:  # runs the startup that would add exporters
         for path in ("/docs", "/redoc", "/openapi.json"):
             _assert_error(client.get(path), 404, "not_found")
 
@@ -348,7 +488,7 @@ def test_links_out_of_the_artifacts_directory_are_not_followed(artifacts: Path, 
     _link_dir(root / "e1-gate-proof", artifacts / "e1-gate-proof")
     _link_dir(root / "api-runs", outside)
     assert (root / "e1-baseline" / "results.json").is_file()
-    client = TestClient(create_app(root))
+    client = _client(root)
     for path in DATA_PATHS:
         assert client.get(API + path).status_code == 503
     _assert_error(client.post(f"{API}/eval/run", json={"defect": None}), 503, "storage_unavailable")
@@ -364,6 +504,30 @@ def test_api_runs_may_not_be_a_link_to_the_baseline(copy: Path) -> None:
     assert _files(copy / "e1-baseline") == before
 
 
+def test_a_link_swapped_in_after_the_first_check_is_not_used(copy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    token = secrets.token_hex
+
+    def swap(size: int) -> str:  # runs between the check of api-runs and the creation of the run directory
+        (copy / "api-runs").rename(copy / "moved")
+        _link_dir(copy / "api-runs", outside)
+        return token(size)
+
+    monkeypatch.setattr(secrets, "token_hex", swap)
+    _assert_error(_client(copy).post(f"{API}/eval/run", json={"defect": None}), 503, "storage_unavailable")
+    assert _files(outside) == {}
+
+
+def test_an_existing_run_directory_is_never_reused(copy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(secrets, "token_hex", lambda _: "0" * 16)
+    store = ArtifactStore(copy)
+    assert store.new_run_dir() == store.root / "api-runs" / f"run-{'0' * 16}"
+    with pytest.raises(ApiError) as error:
+        store.new_run_dir()
+    assert error.value.code == "storage_unavailable"
+
+
 # ------------------------------------------------------------------ eval/run
 
 
@@ -376,7 +540,7 @@ def test_a_run_writes_only_to_its_own_directory(
     artifacts: Path, copy: Path, defect: str | None
 ) -> None:
     before = _files(copy.parent)
-    client = TestClient(create_app(copy))
+    client = _client(copy)
     bodies = []
     for _ in range(2):
         response = client.post(f"{API}/eval/run", json={"defect": defect}, headers={"Origin": ALLOWED_ORIGINS[0]})
@@ -416,7 +580,7 @@ def test_a_run_writes_only_to_its_own_directory(
     ],
 )
 def test_invalid_run_requests_start_nothing(copy: Path, body: object) -> None:
-    response = TestClient(create_app(copy)).post(f"{API}/eval/run", json=body)
+    response = _client(copy).post(f"{API}/eval/run", json=body)
     _assert_error(response, 422, "invalid_request")
     assert not (copy / "api-runs").exists()
 
@@ -431,7 +595,7 @@ def test_a_second_run_is_refused_while_one_is_running(copy: Path, monkeypatch: p
         return real(*args, **kwargs)
 
     monkeypatch.setattr(app_module, "write_artifacts", held)
-    client = TestClient(create_app(copy))
+    client = _client(copy)
     with ThreadPoolExecutor(1) as pool:
         first = pool.submit(client.post, f"{API}/eval/run", json={"defect": None})
         try:
@@ -450,8 +614,13 @@ def test_a_second_run_is_refused_while_one_is_running(copy: Path, monkeypatch: p
 
 def test_the_server_binds_to_loopback_unless_told_otherwise(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(server.uvicorn, "run", lambda _app, **kwargs: calls.append(kwargs))
+    apps: list[Any] = []
+    monkeypatch.setattr(server.uvicorn, "run", lambda app, **kwargs: (apps.append(app), calls.append(kwargs)))
     server.main([])
     server.main(["--host", "0.0.0.0", "--port", "9000", "--artifacts-dir", str(tmp_path)])
     assert [(c["host"], c["port"]) for c in calls] == [("127.0.0.1", 8000), ("0.0.0.0", 9000)]
     assert DEFAULT_ARTIFACTS_DIR == runner.REPO_ROOT / "artifacts"
+
+    server.main(["--host", "lab.internal"])
+    statuses = [TestClient(app, base_url="http://lab.internal:8000").get(f"{API}/health").status_code for app in apps]
+    assert statuses == [400, 400, 200]  # only the server that was given this name answers to it

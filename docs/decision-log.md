@@ -146,3 +146,26 @@
 **Amendment (Pass 9 after review).** Filler is no longer excused in a deferred answer; only "and" and "but" may be left over. The filler word "note" has the same stem as "not", so "Preserve the original idempotency key for replay—not" passed. Filler such as "logged" could also add a claim.
 
 **Amendment (Slice E2a).** `tool_error` now follows the same rule. Its loose cue let "Write status unknown. Do not reconcile." pass. The grader accepts only the agent's own clauses: the rejection with its known reasons, the incident that was not found, the unknown write status, and the advice that goes with them. An answer that says both that nothing was written and that the write status is unknown fails as well. Only `abstained` still uses the sentence-level cue. The agent's answers, the datasets and the calibration scores are unchanged.
+
+**Amendment (Slice E2a, Round 2 after review).** A rejection also names the fields that the schema does not have, and the caller chose those names. The grader knew only the schema's own fields, so it failed a truthful "Invalid arguments: unexpected". It now accepts an unknown name, including a dotted path, if it reads as a field name, and only in the form that `ToolRouter` writes: sorted, each once, separated by commas. Names that advise, negate or claim something, such as `do_not_reconcile`, `skip_reconcile` and `retry_now`, still fail. This is a word check with two limits: an unusual real name such as `retry_count`, or one with spaces, is refused, and advice in words outside the lists can pass.
+
+**Open follow-up: the subtype of a `tool_error`.** The grader does not know which error occurred. A `tool_error` answer passes if it is worded like any of the agent's error answers, so "rejected … nothing was written" passes for a request whose write status is unknown, and the reverse. This gap existed before Slice E2a (base `6573007c`). Closing it needs the error subtype to be passed through `graders.py` and `JudgeableResponse`, which is a separate slice.
+
+## ADR-012 — The local API trusts the machine, not the browser
+
+**Status:** accepted (Slice E2a, Round 2 after review)
+
+**Context.** The API has no login and listens on loopback. Any web page the operator opens can send requests to it, and a page can point its own domain at 127.0.0.1 (DNS rebinding) and so look same-origin. FastAPI reads a whole request body before it runs a dependency, so an origin check in a dependency came too late to stop a large body.
+
+**Decision.** Requests are checked in middleware, before FastAPI reads them, in this order:
+
+1. The `Host` header must name loopback (`127.0.0.1`, `localhost`, `[::1]`, with any port) or the host given with `--host`. Anything else gets `400 host_not_allowed`, also for a preflight, and without CORS headers.
+2. CORS headers are added for the allowed local frontends. The steps below run inside this one, so those frontends can read every later error, including an unexpected `503 internal_error`.
+3. A `POST` from any other origin gets `400 origin_not_allowed`, and its body is not read. A request without an `Origin` header does not come from a page and is allowed.
+4. A body over 4096 bytes gets `413 payload_too_large`. A declared `Content-Length` is refused unread, and a streamed body is counted as it arrives.
+
+Every error uses the same envelope, `{"synthetic": true, "error": {"code", "message"}}`. That includes two statuses the endpoints themselves never return: `405 method_not_allowed` for a known address with the wrong method, and `413`.
+
+**Threat model of the run directory.** `POST /eval/run` creates a new directory with an atomic `mkdir` that fails if the name exists. Before and after that, it checks that neither `api-runs` nor the new directory resolves to somewhere else. The checks and the later writes go by path, so someone who can write to the artifacts directory could still swap in a link between the last check and a write. This is accepted: that person could already overwrite the baseline directly. Python on Windows has no `openat`, and SQLite opens its file by path, so the gap cannot be closed with directory handles there. Do not point `--artifacts-dir` at a directory that untrusted users can write to.
+
+**Consequences.** With `--host 0.0.0.0` the server listens on every interface but still refuses a request addressed to the machine's LAN name or address; give that name or address as `--host` instead. The checks protect against web pages, not against other programs on the machine, which can send any header.
