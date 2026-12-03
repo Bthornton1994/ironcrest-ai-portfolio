@@ -408,3 +408,15 @@ def test_disabled_sqlite_store_does_not_dedupe() -> None:
     off = SqliteIdempotencyStore(enabled=False)
     off.put("k", {"a": 1})
     assert off.get("k") is None and "k" not in off and len(off) == 0
+
+
+def test_disabled_sqlite_store_does_not_show_claims_in_its_file(tmp_path: Path) -> None:
+    path = tmp_path / "idem.sqlite"
+    on, off = SqliteIdempotencyStore(path), SqliteIdempotencyStore(path, enabled=False)
+    token = on.claim("k", "f").token
+    assert on.peek("k", "f").token == token and off.peek("k", "f") is None
+    on.complete("k", token, {"a": 1})
+    assert on.peek("k", "f").status == "done" and off.peek("k", "f") is None
+    assert off.peek("k", "another request") is None  # no conflict either: it remembers nothing
+    on.close()
+    off.close()

@@ -180,3 +180,44 @@ Not covered on either platform: a process with the same user's rights can create
 **Logging.** An unexpected failure is logged as its exception type only, because a message or traceback can hold paths, data or secrets. This covers reading the body and sending the response too. A failure after the response has started is not raised again, because the server would log its traceback. The cost is that the operator must reproduce a failure to see its cause.
 
 **Consequences.** With `--host 0.0.0.0` the server listens on every interface but still refuses a request addressed to the machine's LAN name or address; give that name or address as `--host` instead. The checks protect against web pages, not against other programs on the machine, which can send any header.
+
+## ADR-013 — The Agent Control Center decides in code, and its SQLite back office stores at most one record per approval
+
+**Status:** accepted (Slice C1)
+
+**Context.** An agent that can open work orders and escalate incidents needs limits it cannot talk its way past: rules, a person's approval for the riskier actions, a stop button and a spending cap. Those limits must also survive a restart, and a crash must not turn one approval into two writes.
+
+**Decision: default deny.** `policy_guard/gateway.py` matches explicit rules on four conditions: the tool (`actions`), the caller's role (`roles`), whether the club that owns the record is the caller's own (`relations`) and the work-order priority (`priorities`). No rule looks at `agent_id`: `engine.py` checks it against the registered agents before the rules run, and binds it to the approval and the execution. Any matching forbid wins, then any approval requirement, then a permit, whatever the order of the rules. No match is a forbid. The owning club comes from the registry, not from the request, and a missing record is refused in the same way as another club's. The gateway computes `policy_fingerprint`, a SHA-256 of the version and the active rules that does not depend on their order. A test pins it to `POLICY_VERSION`, so a changed rule needs a new version. `ToolRouter` still validates every call behind the gateway. Its default allowlist, which Project 1 uses, is unchanged.
+
+**Decision: an approval covers one exact request, once.** It is bound to the agent, the caller's role and club, the tool, a SHA-256 of the cleaned arguments, the target club, the idempotency key, the policy version and the policy fingerprint, and it expires 15 minutes after the request. The agent must present the same request again. One transaction re-checks the binding, expiry, policy version, policy fingerprint, kill switch and budget, consumes the approval, reserves the simulated spend and records the execution. If any check fails, none of that is kept. Because the fingerprint comes from the rules, open approvals and replays are refused while the active rules differ from the ones they were decided under, even when somebody keeps the version name. The refusal does not cancel an approval: if the original rules return before it expires, it can be used again. Agents have no credentials, and operator actions accept only an enrolled `operator:` identity with its credential, which is stored as a salted PBKDF2 hash. Managers decide for their own club. Rate-card exports and budget caps need compliance, and a manager cannot release a stop that compliance set.
+
+**Decision: an uncertain write waits for a person.** Control state, idempotency claims and the back office are three files without a shared transaction. The order is: admit, claim the key, write, complete the claim, record success.
+
+The back office enforces the single record itself, because only it can do so in the transaction that writes. The request's scoped key (club, tool and idempotency key) is `UNIQUE` there. Each write also carries its attempt number, which goes up with every replay, and the back office refuses an attempt that has been revoked.
+
+| Failure | State | Way out |
+|---|---|---|
+| Error before the write | Claim released, spend returned, dead-lettered with its original key | An operator replays it; kill switch, budget, policy version and policy fingerprint are checked again |
+| Error once the write has started | `write_status_unknown`, claim kept | `reconcile_pending_write` |
+| Process death at any step after admission | Execution stays `executing`; a retry gets `write_status_unknown` | `reconcile_pending_write`, after 60 seconds |
+| Writer stalls, is reconciled, then continues | Its attempt is revoked. When it reaches the back office, the write is refused with `write_attempt_revoked`, whether or not the replay has run. A writer that stalled before claiming the key and continues after the replay has completed stops earlier, at `claim_already_held`, and reports `write_status_unknown` | An operator's replay, if it has not run yet; a revoked attempt can never write |
+
+Reconciliation takes its answer from the back-office record, not from the operator, and never adds a record. If the record exists, the execution succeeded. If it does not, the same `BEGIN IMMEDIATE` transaction that found nothing revokes the attempt. The request is then dead-lettered and can be replayed. Nothing retries a write automatically.
+
+The whole reconciliation, including the claim and the back office, runs inside one `BEGIN IMMEDIATE` transaction on the control store. A replay is admitted in such a transaction too, so a reconciliation that read one attempt cannot release or complete the claim of the next. There is no lease to expire: if the reconciling process dies, SQLite drops its lock, the execution is still unsettled, and reconciling it again gives the same answer. The cost is that other control decisions wait while a reconciliation uses the other two files.
+
+**Threat model.** This demonstrates separation of duties in a local CLI on synthetic data. It is not production authentication: there is no identity provider, OAuth, session, credential rotation, lockout or rate limit.
+
+- *Trusted host.* The host program states which agent is calling and for which role and club. Neither is authenticated. Callers are roles, not people, so nothing stops one person from being behind both the request and the approval.
+- *Same OS user.* Anyone who can write to the files is outside the boundary. The triggers stop an `UPDATE`, `DELETE` or `INSERT OR REPLACE` on the audit log, but such a user can drop them. Opening the control store or the back office refuses a changed schema, or one from an earlier version, which is not upgraded. It does not detect rewritten rows. The files are created with mode 0600 on POSIX. On Windows they inherit the directory's permissions.
+- *Clock.* Expiry uses the system clock, so setting it back extends an approval.
+
+**Consequences.**
+
+- The single-record guarantee covers one back-office SQLite file on one machine, written only through this code. It is not exactly-once delivery to an outside system: a real one would have to enforce the key and the attempt itself, or a stalled writer could duplicate there. Deleting the file or restoring an older copy loses its records and revocations.
+- The 60-second wait is not what prevents duplicates. It only avoids revoking a writer that is merely slow. A slower one is refused and needs an operator's replay.
+- A writer that stalled before claiming the key can continue at the moment a replay starts and take the claim first. It still cannot write, but the replay then stops at `claim_already_held` with `write_status_unknown` and has to be reconciled and replayed again.
+- The kill switch stops new calls, reads included. It does not interrupt a write that was already admitted.
+- Budget caps are lifetime totals of simulated cost, not a daily allowance. Circuit breaker state is per process and is lost on restart.
+- Credentials and PII are removed from free text by pattern before it is hashed or stored. A name, or a secret in an unknown shape, is not recognised.
+- `control-center prove-controls` runs 14 probes, one clean run and 13 attacks or failures, and exits 0 only if every control holds. It proves those cases, not the absence of others.
