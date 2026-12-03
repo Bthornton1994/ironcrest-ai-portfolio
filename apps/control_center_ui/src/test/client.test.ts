@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ApiClientError, api, scrubSecret, setActiveSessionCredential } from '../api/client'
+import { ApiClientError, SAFE_ERROR_MESSAGES, api } from '../api/client'
 import {
   approvedApproval,
   envelope,
@@ -18,18 +18,44 @@ const session = {
 }
 
 describe('Control Center API client', () => {
-  it.each([401, 403, 404, 409, 422, 503])(
-    'preserves code, message, and HTTP %i from error envelopes',
-    async (status) => {
-      mockApi(() => envelope('sample_code', 'Sample failure.', status))
+  it.each([
+    [401, 'operator_authentication_failed'],
+    [403, 'operator_not_authorized'],
+    [404, 'approval_not_found'],
+    [409, 'write_may_be_in_flight'],
+    [422, 'invalid_arguments'],
+    [503, 'proof_unavailable'],
+  ] as const)(
+    'maps allowlisted HTTP %i code %s to its fixed safe message without copying server text',
+    async (status, code) => {
+      mockApi(() => envelope(code, 'Untrusted server detail that must never be shown.', status))
       await expect(api.overview(signal)).rejects.toMatchObject({
         name: 'ApiClientError',
-        code: 'sample_code',
-        message: 'Sample failure.',
+        code,
+        message: SAFE_ERROR_MESSAGES[code],
         status,
       })
     },
   )
+
+  it('rejects unrecognized error codes with a fixed generic message without copying untrusted code or message', async () => {
+    const echoed = 'icop_UnknownCodeEcho_1234'
+    mockApi(() => envelope(`unrecognized_${echoed}`, `Echoed ${echoed} in message`, 422))
+    let caught: unknown
+    try {
+      await api.overview(signal)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toMatchObject({
+      name: 'ApiClientError',
+      code: 'api_error',
+      message: 'The Control Center API rejected the request (HTTP 422).',
+      status: 422,
+    })
+    expect(JSON.stringify(caught)).not.toContain(echoed)
+    expect(String(caught)).not.toContain(echoed)
+  })
 
   it('rejects responses missing synthetic: true and handles non-JSON proxy errors', async () => {
     mockApi(() => new Response('proxy unavailable', { status: 503 }))
@@ -69,13 +95,13 @@ describe('Control Center API client', () => {
     })
   })
 
-  it('preserves a genuine HTTP 500 error envelope and maps network errors to offline', async () => {
-    mockApi(() => envelope('internal_error', 'Database locked.', 500))
+  it('maps a genuine HTTP 500 internal_error envelope to its fixed safe message and network errors to offline', async () => {
+    mockApi(() => envelope('internal_error', 'Raw traceback detail.', 500))
     await expect(api.overview(signal)).rejects.toMatchObject({
       name: 'ApiClientError',
       code: 'internal_error',
       status: 500,
-      message: 'Database locked.',
+      message: SAFE_ERROR_MESSAGES.internal_error,
     })
 
     mockApi(() => Promise.reject(new TypeError('Failed to fetch')))
@@ -93,7 +119,7 @@ describe('Control Center API client', () => {
         return json({ synthetic: true, approval: approvedApproval })
       }
       if (url.pathname.endsWith('/deny')) {
-        return envelope('operator_authentication_failed', 'Invalid operator credentials.', 401)
+        return envelope('operator_authentication_failed', `Bad key ${session.credential}`, 401)
       }
       if (url.pathname.includes('/kill-switches/')) {
         return json({ synthetic: true, kill_switch: overviewFixture.kill_switches[1] })
@@ -126,6 +152,11 @@ describe('Control Center API client', () => {
       caught = error
     }
     expect(caught).toBeInstanceOf(ApiClientError)
+    expect(caught).toMatchObject({
+      code: 'operator_authentication_failed',
+      message: SAFE_ERROR_MESSAGES.operator_authentication_failed,
+      status: 401,
+    })
     expect(JSON.stringify(caught)).not.toContain(session.credential)
     expect(String(caught)).not.toContain(session.credential)
 
@@ -266,60 +297,46 @@ describe('Control Center API client', () => {
     })
   })
 
-  it('scrubs active operator credentials echoed in server error envelopes', async () => {
-    mockApi(() =>
-      envelope(
-        'operator_authentication_failed',
-        `Rejected credential ${session.credential} for ${session.operatorId}.`,
-        401,
-      ),
+  it('never leaks credentials echoed in deferred GET error envelopes in any case or encoding', async () => {
+    let resolveResponse!: (res: Response) => void
+    const deferred = new Promise<Response>((resolve) => {
+      resolveResponse = resolve
+    })
+    mockApi(() => deferred)
+
+    const pendingGet = api.audit(
+      { event: '', outcome: '', club_id: '', tool_name: '' },
+      0,
+      25,
+      signal,
     )
-
-    let caught: unknown
-    try {
-      await api.approveApproval(pendingApproval.approval_id, 'Checked', session, signal)
-    } catch (error) {
-      caught = error
-    }
-    expect(caught).toBeInstanceOf(ApiClientError)
-    const err = caught as ApiClientError
-    expect(err.status).toBe(401)
-    expect(err.code).toBe('operator_authentication_failed')
-    expect(err.message).toContain('[REDACTED]')
-    expect(err.message).not.toContain(session.credential)
-  })
-
-  it('scrubs the active session credential on unauthenticated GET errors, case variations, outer whitespace, and multiple occurrences', async () => {
-    const rawSecret = '  icop_MixedCase+Secret$42  '
-    const trimmed = rawSecret.trim()
-    setActiveSessionCredential(rawSecret)
-    mockApi(() =>
+    const secret = 'icop_DeferredSecret+Race/42'
+    resolveResponse(
       envelope(
-        `err_${trimmed.toUpperCase()}`,
-        `Echo 1: ${trimmed}; Echo 2: ${trimmed.toUpperCase()}; Echo 3: ${rawSecret}`,
+        `leak_${secret}`,
+        `Echo ${secret} / ${secret.toUpperCase()} / ${encodeURIComponent(secret)}`,
         503,
       ),
     )
 
     let caught: unknown
     try {
-      await api.audit({ event: '', outcome: '', club_id: '', tool_name: '' }, 0, 25, signal)
+      await pendingGet
     } catch (error) {
       caught = error
     }
-    expect(caught).toBeInstanceOf(ApiClientError)
-    const err = caught as ApiClientError
-    expect(err.status).toBe(503)
-    expect(err.code).toBe('err_[REDACTED]')
-    expect(err.message).toBe('Echo 1: [REDACTED]; Echo 2: [REDACTED]; Echo 3: [REDACTED]')
-    expect(err.message.toLowerCase()).not.toContain(trimmed.toLowerCase())
-
-    expect(scrubSecret('Keep normal text intact.', '   ')).toBe('Keep normal text intact.')
-    setActiveSessionCredential(null)
+    expect(caught).toMatchObject({
+      name: 'ApiClientError',
+      code: 'api_error',
+      status: 503,
+      message: 'The Control Center API rejected the request (HTTP 503).',
+    })
+    const serialized = JSON.stringify(caught) + String(caught)
+    expect(serialized.toLowerCase()).not.toContain(secret.toLowerCase())
+    expect(serialized).not.toContain(encodeURIComponent(secret))
   })
 
   it('fails closed without leaking credentials when server error fields are non-strings', async () => {
-    setActiveSessionCredential(session.credential)
     mockApi(() =>
       json(
         {

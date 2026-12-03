@@ -14,13 +14,7 @@ import { useQuery } from './useQuery'
 
 const PAGE_LIMIT = 25
 
-export function AuditView({
-  refreshKey,
-  secret,
-}: {
-  refreshKey: number
-  secret?: string | null
-}) {
+export function AuditView({ refreshKey }: { refreshKey: number }) {
   const [filters, setFilters] = useState<AuditFilters>({
     event: '',
     outcome: '',
@@ -117,7 +111,7 @@ export function AuditView({
       </p>
 
       {query.state === 'error' && (
-        <ErrorStatus error={query.error} label="audit log" secret={secret} onRetry={query.retry} />
+        <ErrorStatus error={query.error} label="audit log" onRetry={query.retry} />
       )}
 
       {query.state === 'ready' && query.data.items.length > 0 && (

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { api, setActiveSessionCredential } from './api/client'
+import { useCallback, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { api } from './api/client'
 import { DEFAULT_OPERATORS, type OperatorInfo, type OperatorSession } from './api/types'
 import { ApprovalsView } from './ApprovalsView'
 import { AuditView } from './AuditView'
@@ -36,11 +36,6 @@ export function App() {
   const [credentialInput, setCredentialInput] = useState('')
   const [session, setSession] = useState<OperatorSession | null>(null)
   const [sessionError, setSessionError] = useState('')
-
-  useEffect(() => {
-    setActiveSessionCredential(session?.credential ?? null)
-    return () => setActiveSessionCredential(null)
-  }, [session])
 
   const bumpRefresh = useCallback(() => {
     setRefreshKey((current) => current + 1)
@@ -92,7 +87,6 @@ export function App() {
     }
     const chosen =
       operators.find((item) => item.operator_id === selectedOperatorId) ?? operators[0]
-    setActiveSessionCredential(trimmed)
     setSession({
       operatorId: chosen.operator_id,
       credential: trimmed,
@@ -104,7 +98,6 @@ export function App() {
   }
 
   function handleClearSession() {
-    setActiveSessionCredential(null)
     setSession(null)
     setCredentialInput('')
     setSessionError('')
@@ -148,8 +141,8 @@ export function App() {
     openedTabs.executions && (
       <ExecutionsView session={session} refreshKey={refreshKey} onMutated={bumpRefresh} />
     ),
-    openedTabs.audit && <AuditView refreshKey={refreshKey} secret={session?.credential} />,
-    <ProofsView proof={proof} secret={session?.credential} />,
+    openedTabs.audit && <AuditView refreshKey={refreshKey} />,
+    <ProofsView proof={proof} />,
   ]
 
   return (

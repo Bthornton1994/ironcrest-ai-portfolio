@@ -124,7 +124,7 @@ export function OverviewView({
   return (
     <>
       <h2>Overview</h2>
-      <QueryContent query={overview} label="overview" secret={session?.credential}>
+      <QueryContent query={overview} label="overview">
         {(data) => (
           <>
             <KpiStrip counts={data.counts} />
@@ -141,7 +141,7 @@ export function OverviewView({
           </>
         )}
       </QueryContent>
-      <RequestSimulator agents={agents} secret={session?.credential} onMutated={onMutated} />
+      <RequestSimulator agents={agents} onMutated={onMutated} />
     </>
   )
 }
@@ -241,7 +241,7 @@ function KillSwitchesSection({
       <div className="section-heading">
         <h3 id="kill-switches-heading">Kill Switches</h3>
       </div>
-      {errorMsg != null && <ErrorStatus error={errorMsg} secret={session?.credential} />}
+      {errorMsg != null && <ErrorStatus error={errorMsg} />}
       <p className="notice" role="status">
         {statusMsg}
       </p>
@@ -381,7 +381,7 @@ function BudgetsSection({
       <div className="section-heading">
         <h3 id="budgets-heading">Budgets</h3>
       </div>
-      {errorMsg != null && <ErrorStatus error={errorMsg} secret={session?.credential} />}
+      {errorMsg != null && <ErrorStatus error={errorMsg} />}
       <p className="notice" role="status">
         {statusMsg}
       </p>
@@ -477,11 +477,9 @@ function BudgetsSection({
 
 function RequestSimulator({
   agents,
-  secret,
   onMutated,
 }: {
   agents: string[]
-  secret?: string | null
   onMutated: () => void
 }) {
   const initial = SIMULATOR_PRESETS[0].request
@@ -659,7 +657,7 @@ function RequestSimulator({
       </form>
       {errorMsg != null && (
         <p className="notice error" role="alert">
-          {errorMessage(errorMsg, secret)}
+          {errorMessage(errorMsg)}
         </p>
       )}
       {outcome && <OutcomePanel title="Simulated Request Outcome" outcome={outcome} />}

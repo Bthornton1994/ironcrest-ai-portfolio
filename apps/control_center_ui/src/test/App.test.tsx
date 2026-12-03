@@ -1,8 +1,9 @@
-import { render, screen, within } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import axe from 'axe-core'
 import { describe, expect, it } from 'vitest'
 import { App } from '../App'
+import { SAFE_ERROR_MESSAGES } from '../api/client'
 import '../styles.css'
 import {
   POLICY_FINGERPRINT,
@@ -176,7 +177,9 @@ describe('Agent Control Center UI', () => {
 
     await activateOperator(user, 'operator:gm-downtown', 'icop_gm_secret')
     await user.click(screen.getByRole('button', { name: 'Engage downtown kill switch' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Manager cannot override compliance hold.')
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      SAFE_ERROR_MESSAGES.operator_not_authorized,
+    )
     expect(ksReason).toHaveValue('Emergency stop')
 
     switchError = false
@@ -339,7 +342,9 @@ describe('Agent Control Center UI', () => {
     const unknownReason = screen.getByLabelText(`Action reason for ${unknownExecution.execution_id}`)
     await user.type(unknownReason, 'Verified back office')
     await user.click(screen.getByRole('button', { name: `Reconcile ${unknownExecution.execution_id}` }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('Wait for reconciliation grace period.')
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      SAFE_ERROR_MESSAGES.write_may_be_in_flight,
+    )
     expect(unknownReason).toHaveValue('Verified back office')
 
     reconcileConflict = false
@@ -416,7 +421,7 @@ describe('Agent Control Center UI', () => {
     await user.click(tab('Proofs'))
     const panel = screen.getByRole('tabpanel', { name: 'Proofs' })
     expect(await within(panel).findByRole('alert')).toHaveTextContent(
-      'Control proof artifact has not been generated.',
+      SAFE_ERROR_MESSAGES.proof_unavailable,
     )
 
     proofAvailable = true
@@ -680,7 +685,7 @@ describe('Agent Control Center UI', () => {
     expect(within(panel).queryByText(pageTwoExec.execution_id)).not.toBeInTheDocument()
   })
 
-  it('scrubs active operator credentials from rendered error alerts if echoed by the server', async () => {
+  it('displays only fixed safe messages when the server echoes operator credentials in error envelopes', async () => {
     const leakedSecret = 'icop_echoed_secret_9999'
     mockApi((url, init) => {
       if (url.pathname === '/api/v1/kill-switches/downtown' && init?.method === 'POST') {
@@ -688,6 +693,13 @@ describe('Agent Control Center UI', () => {
           'operator_authentication_failed',
           `Invalid credential: ${leakedSecret}`,
           401,
+        )
+      }
+      if (url.pathname === '/api/v1/approvals') {
+        return envelope(
+          `unknown_${leakedSecret}`,
+          `Backend failure echoing ${leakedSecret} and ${leakedSecret.toUpperCase()}`,
+          503,
         )
       }
     })
@@ -700,42 +712,64 @@ describe('Agent Control Center UI', () => {
     await user.click(screen.getByRole('button', { name: 'Engage downtown kill switch' }))
 
     const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('Invalid credential: [REDACTED]')
-    expect(alert.textContent).not.toContain(leakedSecret)
-  })
-
-  it('scrubs active operator credentials from unauthenticated GET tab load errors', async () => {
-    const activeSecret = 'icop_ActiveGetSecret_7788'
-    mockApi((url) => {
-      if (url.pathname === '/api/v1/approvals') {
-        return envelope(
-          'approvals_failed',
-          `Backend failure echoing ${activeSecret} and ${activeSecret.toUpperCase()}`,
-          503,
-        )
-      }
-      if (url.pathname === '/api/v1/audit') {
-        return envelope('audit_failed', `Audit error with ${activeSecret}`, 503)
-      }
-    })
-    const user = userEvent.setup()
-    render(<App />)
-    await screen.findByRole('table', { name: 'Kill switches' })
-
-    await activateOperator(user, 'operator:gm-downtown', activeSecret)
+    expect(alert).toHaveTextContent(SAFE_ERROR_MESSAGES.operator_authentication_failed)
+    expect(alert.textContent?.toLowerCase()).not.toContain(leakedSecret.toLowerCase())
 
     await user.click(tab('Approvals'))
     const approvalsPanel = screen.getByRole('tabpanel', { name: 'Approvals' })
     const approvalsAlert = await within(approvalsPanel).findByRole('alert')
     expect(approvalsAlert).toHaveTextContent(
-      'Backend failure echoing [REDACTED] and [REDACTED]',
+      'The Control Center API rejected the request (HTTP 503).',
     )
-    expect(approvalsAlert.textContent?.toLowerCase()).not.toContain(activeSecret.toLowerCase())
+    expect(approvalsAlert.textContent?.toLowerCase()).not.toContain(leakedSecret.toLowerCase())
+  })
 
+  it('never leaks credentials across a deferred GET that starts before session activation and resolves before session clear', async () => {
+    let resolveAudit!: (response: Response) => void
+    const deferredAudit = new Promise<Response>((resolve) => {
+      resolveAudit = resolve
+    })
+    mockApi((url) => {
+      if (url.pathname === '/api/v1/audit') return deferredAudit
+    })
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('table', { name: 'Kill switches' })
+
+    // 1. Start GET /api/v1/audit while NO operator session is active.
     await user.click(tab('Audit'))
     const auditPanel = screen.getByRole('tabpanel', { name: 'Audit' })
+    expect(within(auditPanel).getByRole('status')).toHaveTextContent('Loading audit log…')
+
+    // 2. Activate an operator session while GET /api/v1/audit is still in flight.
+    const racedSecret = 'icop_DeferredRaceSecret_9911'
+    await activateOperator(user, 'operator:gm-downtown', racedSecret)
+
+    // 3. Resolve the deferred GET with an error envelope echoing the credential in both code and message.
+    await act(async () => {
+      resolveAudit(
+        envelope(
+          `audit_err_${racedSecret}`,
+          `Server echoed ${racedSecret} and ${racedSecret.toUpperCase()}`,
+          503,
+        ),
+      )
+    })
+
     const auditAlert = await within(auditPanel).findByRole('alert')
-    expect(auditAlert).toHaveTextContent('Audit error with [REDACTED]')
-    expect(auditAlert.textContent?.toLowerCase()).not.toContain(activeSecret.toLowerCase())
+    expect(auditAlert).toHaveTextContent('The Control Center API rejected the request (HTTP 503).')
+    expect(auditAlert.textContent?.toLowerCase()).not.toContain(racedSecret.toLowerCase())
+
+    // 4. Clear the operator session and verify the stored/rendered alert still never leaks the credential.
+    const sessionBar = screen.getByRole('region', { name: 'Operator session' })
+    await user.click(within(sessionBar).getByRole('button', { name: 'Clear Session' }))
+    expect(within(sessionBar).getByRole('status')).toHaveTextContent('No active operator session')
+    expect(within(auditPanel).getByRole('alert')).toHaveTextContent(
+      'The Control Center API rejected the request (HTTP 503).',
+    )
+    expect(within(auditPanel).getByRole('alert').textContent?.toLowerCase()).not.toContain(
+      racedSecret.toLowerCase(),
+    )
   })
 })

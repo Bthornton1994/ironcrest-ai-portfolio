@@ -32,6 +32,55 @@ export class ApiClientError extends Error {
   }
 }
 
+export const SAFE_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  operator_authentication_failed: 'Operator authentication failed.',
+  operator_not_authorized: 'Operator is not authorized for this action.',
+  tool_not_allowed_for_role: 'This tool is not allowed for the caller role.',
+  external_email_forbidden: 'External email is forbidden by policy.',
+  resource_out_of_scope: 'Requested resource is outside the caller club scope.',
+  restricted_export_forbidden: 'Restricted export is forbidden by policy.',
+  no_matching_permit: 'No policy rule permits this request.',
+  approval_not_found: 'Approval record was not found.',
+  execution_not_found: 'Execution record was not found.',
+  unknown_tool: 'Tool is not registered.',
+  unknown_agent: 'Agent is not registered.',
+  idempotency_conflict: 'Idempotency key conflicts with an existing request.',
+  idempotency_key_mismatch: 'Idempotency key does not match the request arguments.',
+  approval_binding_mismatch: 'Request does not match the bound approval.',
+  approval_expired: 'Approval has expired.',
+  approval_pending: 'Approval is still pending operator decision.',
+  approval_denied: 'Approval was denied.',
+  approval_consumed: 'Approval has already been consumed.',
+  policy_version_mismatch: 'Policy version has changed since this record was created.',
+  policy_fingerprint_mismatch: 'Policy rules changed since this record was created.',
+  kill_switch_global: 'Global kill switch is engaged.',
+  kill_switch_club: 'Club kill switch is engaged.',
+  budget_exceeded_global: 'Global budget cap has been exceeded.',
+  budget_exceeded_club: 'Club budget cap has been exceeded.',
+  write_status_unknown: 'Write status is unknown; reconcile before replaying.',
+  not_dead_lettered: 'Execution is not in dead-letter state.',
+  nothing_to_reconcile: 'Execution does not require reconciliation.',
+  write_may_be_in_flight: 'Write may still be in flight; wait for the grace period.',
+  execution_changed_concurrently: 'Execution changed concurrently; refresh and retry.',
+  records_disagree: 'Control store and back-office records disagree.',
+  operator_already_enrolled: 'Operator is already enrolled.',
+  invalid_arguments: 'Request arguments failed schema validation.',
+  invalid_idempotency_key: 'Idempotency key format is invalid.',
+  invalid_scope: 'Target scope is invalid.',
+  invalid_reason: 'Reason must be 1 to 280 characters.',
+  invalid_budget_cap: 'Budget cap value is invalid.',
+  invalid_request: 'The request payload was invalid.',
+  internal_error: 'The Control Center API encountered an internal error.',
+  proof_unavailable: 'Control proof artifact is unavailable.',
+  proof_invalid: 'Control proof artifact is invalid.',
+  storage_unavailable: 'Control Center storage is unavailable.',
+  host_not_allowed: 'Request host is not allowed.',
+  origin_not_allowed: 'Request origin is not allowed.',
+  payload_too_large: 'Request payload exceeds the maximum allowed size.',
+  unsupported_media_type: 'Unsupported media type; JSON is required.',
+  cors_rejected: 'Cross-origin request was rejected.',
+}
+
 function isErrorEnvelope(value: unknown): value is ErrorEnvelope {
   if (
     !value ||
@@ -61,57 +110,7 @@ const statusMessages: Record<number, string> = {
   503: 'Control Center API is unavailable.',
 }
 
-let activeSessionCredential: string | null = null
-
-export function setActiveSessionCredential(credential: string | null): void {
-  activeSessionCredential = credential && credential.trim() ? credential : null
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-export function scrubSecrets(
-  text: string,
-  secrets: readonly (string | null | undefined)[],
-): string {
-  const candidates = new Set<string>()
-  for (const raw of secrets) {
-    if (!raw) continue
-    const trimmed = raw.trim()
-    if (!trimmed) continue
-    candidates.add(raw)
-    candidates.add(trimmed)
-    candidates.add(encodeURIComponent(raw))
-    candidates.add(encodeURIComponent(trimmed))
-  }
-  if (candidates.size === 0) return text
-  const ordered = [...candidates].sort((a, b) => b.length - a.length)
-  const pattern = new RegExp(ordered.map(escapeRegExp).join('|'), 'gi')
-  return text.replace(pattern, '[REDACTED]')
-}
-
-export function scrubSecret(text: string, secret: string | null | undefined): string {
-  return scrubSecrets(text, [secret])
-}
-
-function extractCredential(headers: HeadersInit | undefined): string | null {
-  if (!headers) return null
-  if (headers instanceof Headers) {
-    return headers.get('X-Operator-Credential')
-  }
-  if (Array.isArray(headers)) {
-    const match = headers.find(([key]) => key.toLowerCase() === 'x-operator-credential')
-    return match ? match[1] : null
-  }
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === 'x-operator-credential') return value
-  }
-  return null
-}
-
 async function request<T>(path: string, signal: AbortSignal, init?: RequestInit): Promise<T> {
-  const secrets = [extractCredential(init?.headers), activeSessionCredential]
   let response: Response
   try {
     response = await fetch(`/api/v1${path}`, { ...init, redirect: 'error', signal })
@@ -139,9 +138,13 @@ async function request<T>(path: string, signal: AbortSignal, init?: RequestInit)
   if (signal.aborted) signal.throwIfAborted()
 
   if (isErrorEnvelope(body)) {
+    const code = body.error.code
+    if (Object.prototype.hasOwnProperty.call(SAFE_ERROR_MESSAGES, code)) {
+      throw new ApiClientError(code, SAFE_ERROR_MESSAGES[code], response.status)
+    }
     throw new ApiClientError(
-      scrubSecrets(body.error.code, secrets),
-      scrubSecrets(body.error.message, secrets),
+      'api_error',
+      `The Control Center API rejected the request (HTTP ${response.status}).`,
       response.status,
     )
   }
@@ -152,7 +155,8 @@ async function request<T>(path: string, signal: AbortSignal, init?: RequestInit)
   if (!response.ok) {
     throw new ApiClientError(
       'http_error',
-      statusMessages[response.status] ?? `Request failed (HTTP ${response.status}).`,
+      statusMessages[response.status] ??
+        `The Control Center API rejected the request (HTTP ${response.status}).`,
       response.status,
     )
   }

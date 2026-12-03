@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { ApiClientError, scrubSecret } from './api/client'
+import { ApiClientError } from './api/client'
 import type { OutcomeModel } from './api/types'
 import type { Query } from './useQuery'
 
@@ -34,14 +34,10 @@ export function formatUtc(ms: number | null): string {
   return `${new Date(ms).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '')} UTC`
 }
 
-export function errorMessage(error: unknown, secret?: string | null): string {
-  const raw =
-    error instanceof ApiClientError
-      ? error.message
-      : error instanceof Error && error.message
-        ? error.message
-        : 'Request failed.'
-  return scrubSecret(raw, secret)
+export function errorMessage(error: unknown): string {
+  if (error instanceof ApiClientError) return error.message
+  if (error instanceof Error && error.message) return error.message
+  return 'Request failed.'
 }
 
 export type BadgeTone = 'ok' | 'warn' | 'danger' | 'neutral'
@@ -101,17 +97,15 @@ export function StatusBadge({
 export function ErrorStatus({
   error,
   label,
-  secret,
   onRetry,
 }: {
   error: unknown
   label?: string
-  secret?: string | null
   onRetry?: () => void
 }) {
   const message = (
     <p className="notice error" role="alert">
-      {errorMessage(error, secret)}
+      {errorMessage(error)}
     </p>
   )
   if (!onRetry) return message
@@ -135,12 +129,10 @@ export function ErrorStatus({
 export function QueryContent<T>({
   query,
   label,
-  secret,
   children,
 }: {
   query: Query<T>
   label: string
-  secret?: string | null
   children: (data: T) => ReactNode
 }) {
   switch (query.state) {
@@ -151,7 +143,7 @@ export function QueryContent<T>({
         </p>
       )
     case 'error':
-      return <ErrorStatus error={query.error} label={label} secret={secret} onRetry={query.retry} />
+      return <ErrorStatus error={query.error} label={label} onRetry={query.retry} />
     case 'ready':
       return children(query.data)
   }

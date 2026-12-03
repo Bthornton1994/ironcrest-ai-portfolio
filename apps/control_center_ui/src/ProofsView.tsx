@@ -2,17 +2,11 @@ import type { ControlProofResponse } from './api/types'
 import { QueryContent, StatusBadge, Table, integer, shortFingerprint } from './ui'
 import type { Query } from './useQuery'
 
-export function ProofsView({
-  proof,
-  secret,
-}: {
-  proof: Query<ControlProofResponse>
-  secret?: string | null
-}) {
+export function ProofsView({ proof }: { proof: Query<ControlProofResponse> }) {
   return (
     <>
       <h2>Proofs</h2>
-      <QueryContent query={proof} label="control proofs" secret={secret}>
+      <QueryContent query={proof} label="control proofs">
         {(data) => {
           const provenCount = data.probes.filter((item) => item.proven).length
           const totalCount = data.probes.length

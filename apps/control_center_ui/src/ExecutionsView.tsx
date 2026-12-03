@@ -160,18 +160,13 @@ export function ExecutionsView({
         </label>
       </fieldset>
 
-      {actionError != null && <ErrorStatus error={actionError} secret={session?.credential} />}
+      {actionError != null && <ErrorStatus error={actionError} />}
       <p className="notice" role="status">
         {actionStatus || listSummary}
       </p>
 
       {query.state === 'error' && (
-        <ErrorStatus
-          error={query.error}
-          label="executions"
-          secret={session?.credential}
-          onRetry={query.retry}
-        />
+        <ErrorStatus error={query.error} label="executions" onRetry={query.retry} />
       )}
 
       {query.state === 'ready' && query.data.items.length > 0 && (
