@@ -96,6 +96,14 @@ def allowed_tools(role: Role) -> list[str]:
 Handler = Callable[[BaseModel, Principal], dict[str, Any]]
 
 
+def _field(schema: type[BaseModel], loc: tuple[int | str, ...]) -> str:
+    """The schema's own name for an invalid field. The caller chose any other name, so it is never repeated."""
+    if not loc:
+        return "<root>"
+    name = str(loc[0])
+    return name if name in schema.model_fields else "<extra>"
+
+
 class ToolRouter:
     """Authorizes from a trusted ``Principal``; the request's own ``role`` is never trusted.
 
@@ -135,7 +143,7 @@ class ToolRouter:
         try:
             args = schema.model_validate(request.arguments)
         except ValidationError as exc:
-            fields = sorted({".".join(str(p) for p in e["loc"]) or "<root>" for e in exc.errors()})
+            fields = sorted({_field(schema, e["loc"]) for e in exc.errors()})
             return None, ToolCallResult(
                 tool_name=request.tool_name,
                 ok=False,
