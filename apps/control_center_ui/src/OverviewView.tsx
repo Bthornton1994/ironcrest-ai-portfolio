@@ -124,7 +124,7 @@ export function OverviewView({
   return (
     <>
       <h2>Overview</h2>
-      <QueryContent query={overview} label="overview">
+      <QueryContent query={overview} label="overview" secret={session?.credential}>
         {(data) => (
           <>
             <KpiStrip counts={data.counts} />
@@ -141,7 +141,7 @@ export function OverviewView({
           </>
         )}
       </QueryContent>
-      <RequestSimulator agents={agents} onMutated={onMutated} />
+      <RequestSimulator agents={agents} secret={session?.credential} onMutated={onMutated} />
     </>
   )
 }
@@ -477,9 +477,11 @@ function BudgetsSection({
 
 function RequestSimulator({
   agents,
+  secret,
   onMutated,
 }: {
   agents: string[]
+  secret?: string | null
   onMutated: () => void
 }) {
   const initial = SIMULATOR_PRESETS[0].request
@@ -655,7 +657,11 @@ function RequestSimulator({
           </span>
         </div>
       </form>
-      {errorMsg != null && <p className="notice error" role="alert">{errorMessage(errorMsg)}</p>}
+      {errorMsg != null && (
+        <p className="notice error" role="alert">
+          {errorMessage(errorMsg, secret)}
+        </p>
+      )}
       {outcome && <OutcomePanel title="Simulated Request Outcome" outcome={outcome} />}
     </section>
   )

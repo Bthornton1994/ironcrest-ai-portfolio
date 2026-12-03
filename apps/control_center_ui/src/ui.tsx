@@ -135,10 +135,12 @@ export function ErrorStatus({
 export function QueryContent<T>({
   query,
   label,
+  secret,
   children,
 }: {
   query: Query<T>
   label: string
+  secret?: string | null
   children: (data: T) => ReactNode
 }) {
   switch (query.state) {
@@ -149,7 +151,7 @@ export function QueryContent<T>({
         </p>
       )
     case 'error':
-      return <ErrorStatus error={query.error} label={label} onRetry={query.retry} />
+      return <ErrorStatus error={query.error} label={label} secret={secret} onRetry={query.retry} />
     case 'ready':
       return children(query.data)
   }

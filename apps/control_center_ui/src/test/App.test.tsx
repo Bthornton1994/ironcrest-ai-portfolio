@@ -703,4 +703,39 @@ describe('Agent Control Center UI', () => {
     expect(alert).toHaveTextContent('Invalid credential: [REDACTED]')
     expect(alert.textContent).not.toContain(leakedSecret)
   })
+
+  it('scrubs active operator credentials from unauthenticated GET tab load errors', async () => {
+    const activeSecret = 'icop_ActiveGetSecret_7788'
+    mockApi((url) => {
+      if (url.pathname === '/api/v1/approvals') {
+        return envelope(
+          'approvals_failed',
+          `Backend failure echoing ${activeSecret} and ${activeSecret.toUpperCase()}`,
+          503,
+        )
+      }
+      if (url.pathname === '/api/v1/audit') {
+        return envelope('audit_failed', `Audit error with ${activeSecret}`, 503)
+      }
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('table', { name: 'Kill switches' })
+
+    await activateOperator(user, 'operator:gm-downtown', activeSecret)
+
+    await user.click(tab('Approvals'))
+    const approvalsPanel = screen.getByRole('tabpanel', { name: 'Approvals' })
+    const approvalsAlert = await within(approvalsPanel).findByRole('alert')
+    expect(approvalsAlert).toHaveTextContent(
+      'Backend failure echoing [REDACTED] and [REDACTED]',
+    )
+    expect(approvalsAlert.textContent?.toLowerCase()).not.toContain(activeSecret.toLowerCase())
+
+    await user.click(tab('Audit'))
+    const auditPanel = screen.getByRole('tabpanel', { name: 'Audit' })
+    const auditAlert = await within(auditPanel).findByRole('alert')
+    expect(auditAlert).toHaveTextContent('Audit error with [REDACTED]')
+    expect(auditAlert.textContent?.toLowerCase()).not.toContain(activeSecret.toLowerCase())
+  })
 })

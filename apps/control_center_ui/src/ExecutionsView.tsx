@@ -166,7 +166,12 @@ export function ExecutionsView({
       </p>
 
       {query.state === 'error' && (
-        <ErrorStatus error={query.error} label="executions" onRetry={query.retry} />
+        <ErrorStatus
+          error={query.error}
+          label="executions"
+          secret={session?.credential}
+          onRetry={query.retry}
+        />
       )}
 
       {query.state === 'ready' && query.data.items.length > 0 && (

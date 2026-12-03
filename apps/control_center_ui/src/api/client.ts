@@ -61,14 +61,38 @@ const statusMessages: Record<number, string> = {
   503: 'Control Center API is unavailable.',
 }
 
-export function scrubSecret(text: string, secret: string | null | undefined): string {
-  if (!secret) return text
-  let cleaned = text.replaceAll(secret, '[REDACTED]')
-  const encoded = encodeURIComponent(secret)
-  if (encoded !== secret) {
-    cleaned = cleaned.replaceAll(encoded, '[REDACTED]')
+let activeSessionCredential: string | null = null
+
+export function setActiveSessionCredential(credential: string | null): void {
+  activeSessionCredential = credential && credential.trim() ? credential : null
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function scrubSecrets(
+  text: string,
+  secrets: readonly (string | null | undefined)[],
+): string {
+  const candidates = new Set<string>()
+  for (const raw of secrets) {
+    if (!raw) continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    candidates.add(raw)
+    candidates.add(trimmed)
+    candidates.add(encodeURIComponent(raw))
+    candidates.add(encodeURIComponent(trimmed))
   }
-  return cleaned
+  if (candidates.size === 0) return text
+  const ordered = [...candidates].sort((a, b) => b.length - a.length)
+  const pattern = new RegExp(ordered.map(escapeRegExp).join('|'), 'gi')
+  return text.replace(pattern, '[REDACTED]')
+}
+
+export function scrubSecret(text: string, secret: string | null | undefined): string {
+  return scrubSecrets(text, [secret])
 }
 
 function extractCredential(headers: HeadersInit | undefined): string | null {
@@ -87,7 +111,7 @@ function extractCredential(headers: HeadersInit | undefined): string | null {
 }
 
 async function request<T>(path: string, signal: AbortSignal, init?: RequestInit): Promise<T> {
-  const credential = extractCredential(init?.headers)
+  const secrets = [extractCredential(init?.headers), activeSessionCredential]
   let response: Response
   try {
     response = await fetch(`/api/v1${path}`, { ...init, redirect: 'error', signal })
@@ -116,8 +140,8 @@ async function request<T>(path: string, signal: AbortSignal, init?: RequestInit)
 
   if (isErrorEnvelope(body)) {
     throw new ApiClientError(
-      scrubSecret(body.error.code, credential),
-      scrubSecret(body.error.message, credential),
+      scrubSecrets(body.error.code, secrets),
+      scrubSecrets(body.error.message, secrets),
       response.status,
     )
   }

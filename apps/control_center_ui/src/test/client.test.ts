@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ApiClientError, api } from '../api/client'
+import { ApiClientError, api, scrubSecret, setActiveSessionCredential } from '../api/client'
 import {
   approvedApproval,
   envelope,
@@ -287,5 +287,65 @@ describe('Control Center API client', () => {
     expect(err.code).toBe('operator_authentication_failed')
     expect(err.message).toContain('[REDACTED]')
     expect(err.message).not.toContain(session.credential)
+  })
+
+  it('scrubs the active session credential on unauthenticated GET errors, case variations, outer whitespace, and multiple occurrences', async () => {
+    const rawSecret = '  icop_MixedCase+Secret$42  '
+    const trimmed = rawSecret.trim()
+    setActiveSessionCredential(rawSecret)
+    mockApi(() =>
+      envelope(
+        `err_${trimmed.toUpperCase()}`,
+        `Echo 1: ${trimmed}; Echo 2: ${trimmed.toUpperCase()}; Echo 3: ${rawSecret}`,
+        503,
+      ),
+    )
+
+    let caught: unknown
+    try {
+      await api.audit({ event: '', outcome: '', club_id: '', tool_name: '' }, 0, 25, signal)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(ApiClientError)
+    const err = caught as ApiClientError
+    expect(err.status).toBe(503)
+    expect(err.code).toBe('err_[REDACTED]')
+    expect(err.message).toBe('Echo 1: [REDACTED]; Echo 2: [REDACTED]; Echo 3: [REDACTED]')
+    expect(err.message.toLowerCase()).not.toContain(trimmed.toLowerCase())
+
+    expect(scrubSecret('Keep normal text intact.', '   ')).toBe('Keep normal text intact.')
+    setActiveSessionCredential(null)
+  })
+
+  it('fails closed without leaking credentials when server error fields are non-strings', async () => {
+    setActiveSessionCredential(session.credential)
+    mockApi(() =>
+      json(
+        {
+          synthetic: true,
+          error: {
+            code: ['non_string', session.credential],
+            message: { leaked: session.credential },
+          },
+        },
+        422,
+      ),
+    )
+
+    let caught: unknown
+    try {
+      await api.approvals({ status: '', club_id: '', tool_name: '' }, 0, 25, signal)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toMatchObject({
+      name: 'ApiClientError',
+      code: 'http_error',
+      status: 422,
+      message: 'The request payload was invalid.',
+    })
+    expect(JSON.stringify(caught)).not.toContain(session.credential)
+    expect(String(caught)).not.toContain(session.credential)
   })
 })
