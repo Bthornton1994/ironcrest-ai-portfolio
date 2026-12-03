@@ -270,6 +270,8 @@ class SqliteIdempotencyStore:
         A pending claim comes with its token, so that an operator who has established what
         happened can ``complete`` or ``release`` a claim whose holder died.
         """
+        if not self.enabled:
+            return None
         with self._lock:
             row = self._db.execute(
                 "SELECT request_fingerprint, status, result_json, claim_token FROM idempotency"

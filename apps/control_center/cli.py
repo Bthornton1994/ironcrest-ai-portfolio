@@ -11,7 +11,7 @@ from pathlib import Path
 from control_center.engine import ControlRequest, Outcome
 from control_center.proofs import COMPLIANCE, GM, STAFF, lab, run_probes, work_order
 from eval_lab.runner import git_state
-from policy_guard import POLICY_VERSION
+from policy_guard import POLICY_VERSION, PolicyGateway
 
 BANNER = "100% SYNTHETIC DATA: no real clubs, people, vendors, money, emails or model calls"
 DEFAULT_OUTPUT_DIR = "artifacts/c1-control-proof"
@@ -77,6 +77,7 @@ def cmd_prove_controls(args: argparse.Namespace) -> int:
         "synthetic": True,
         "proven": proven,
         "policy_version": POLICY_VERSION,
+        "policy_fingerprint": PolicyGateway().policy_fingerprint,
         "git_sha": sha,
         "git_dirty": dirty,
         "probes": rows,

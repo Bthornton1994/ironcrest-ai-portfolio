@@ -15,6 +15,9 @@ keeps the claim, and the outcome is unknown until an operator reconciles it agai
 office. If the process dies, the execution stays ``executing``. It is reconciled the same way,
 after a grace period. Reconciling a request that has no record revokes its attempt, so a writer
 that was only stalled cannot write when it continues.
+
+Reconciling takes place inside one control store transaction, and a replay is admitted in another.
+No replay can therefore start during one, and it cannot touch the claim of a later attempt.
 """
 
 from __future__ import annotations
@@ -261,6 +264,8 @@ class ControlCenter:
                     if approval is not None:
                         if _fingerprint(approval) != _fingerprint(prepared.columns()):
                             raise ControlRefused("idempotency_conflict")
+                        if tx.now_ms >= approval["expires_at_ms"]:  # since _expire_approvals ran
+                            raise ControlRefused("approval_expired")
                         self._require_current_policy(approval)
                     elif prepared.decision.effect == "require_approval":
                         tx.require_budget(prepared.target_club, TOOL_COST_MICRO[prepared.tool])
@@ -428,6 +433,10 @@ class ControlCenter:
 
         If the record exists, the execution succeeded. If it does not, the attempt is revoked, the
         claim is released and the request is dead-lettered, which makes an explicit replay safe.
+
+        One transaction covers all of it, so the attempt that was checked is still the current one
+        when its claim is settled. If this process dies, SQLite drops the transaction and its lock.
+        The execution is then still unsettled, and reconciling it again gives the same answer.
         """
         with self._operator_action("write_reconciled", operator_id, credential, reason, execution_id) as (who, note):
             with self.store.transaction() as tx:
@@ -436,8 +445,7 @@ class ControlCenter:
                     raise ControlRefused("nothing_to_reconcile")
                 if execution["status"] == "executing" and tx.now_ms - execution["updated_at_ms"] < RECONCILE_GRACE_MS:
                     raise ControlRefused("write_may_be_in_flight")
-            record = self._settle_claim(execution)
-            with self.store.transaction() as tx:
+                record = self._settle_claim(execution)
                 if record is not None:
                     tx.move(execution, "succeeded", "reconciled_write_found", record)
                 else:
@@ -457,9 +465,9 @@ class ControlCenter:
     def _settle_claim(self, execution: dict[str, Any]) -> dict[str, Any] | None:
         """Complete or release the claim to match the back office. Returns the record, if there is one.
 
-        Without a record, the attempt is fenced before its claim is released. The claim is settled
-        before the execution is. If this stops halfway, the execution is still unknown, and
-        reconciling it again gives the same answer.
+        Call it inside the control store transaction that checked the execution: that is what keeps
+        a replay from claiming the key meanwhile. Without a record, the attempt is fenced before its
+        claim is released.
         """
         scope_key, fingerprint = execution["scope_key"], _fingerprint(execution)
         try:
@@ -478,7 +486,7 @@ class ControlCenter:
             return written
         except IdempotencyConflictError:
             raise ControlRefused("idempotency_conflict") from None
-        except RuntimeError:  # another operator settled the claim first
+        except RuntimeError:  # the writer itself was still running and settled the claim first
             raise ControlRefused("execution_changed_concurrently") from None
 
     @contextmanager
@@ -567,6 +575,7 @@ class ControlCenter:
             tool_name=request.tool_name,
             club_id=request.on_behalf_of.club_id,
             policy_version=decision.policy_version,
+            policy_fingerprint=decision.policy_fingerprint,
             on_behalf_of_role=request.on_behalf_of.role,
             rule_ids=list(decision.rule_ids),
             reasons=list(decision.reasons),

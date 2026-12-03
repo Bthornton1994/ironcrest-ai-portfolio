@@ -121,7 +121,10 @@ def test_cli_prove_controls_writes_the_proof_and_fails_if_one_control_fails(monk
     monkeypatch.setattr(cli, "run_probes", lambda: rows)
     assert cli.main(["prove-controls", "--output-dir", str(tmp_path)]) == 0
     raw = (tmp_path / "control_proof.json").read_bytes()
-    assert b"\r" not in raw and json.loads(raw)["proven"] is True
+    proof = json.loads(raw)
+    assert b"\r" not in raw and proof["proven"] is True
+    assert proof["policy_version"] == POLICY_VERSION
+    assert proof["policy_fingerprint"] == PolicyGateway().policy_fingerprint
     rows.append({"probe": "b", "proven": False, "checks": [{"check": "y", "ok": False}]})
     assert cli.main(["prove-controls", "--output-dir", str(tmp_path)]) == 1
     assert "NOT PROVEN b" in capsys.readouterr().out
@@ -411,7 +414,7 @@ def drifted(*extra):
     return PolicyGateway((*IRONCREST_RULES, unrelated, *extra), POLICY_VERSION)
 
 
-def test_changed_rules_under_the_same_version_void_open_approvals(t):
+def test_changed_rules_under_the_same_version_refuse_open_approvals(t):
     approved, waiting = work_order(), work_order("wo-proof-0002")
     approval_id = t.approved(approved)
     waiting_id = str(t.center.submit(waiting).approval_id)
@@ -429,6 +432,27 @@ def test_changed_rules_under_the_same_version_void_open_approvals(t):
     assert t.center.execute_approved(t.approved(fresh), fresh).status == "executed"
     t.center.gateway = shipped
     assert t.center.execute_approved(approval_id, approved).status == "executed"
+
+
+@pytest.mark.parametrize("approved", [False, True], ids=["pending", "approved"])
+def test_submit_does_not_reuse_an_approval_that_expires_during_the_request(t, monkeypatch, approved):
+    """The deadline passes after the expiry sweep and before the admission transaction starts."""
+    request = work_order()
+    first = t.approved(request) if approved else t.center.submit(request).approval_id
+    prepare, wait_ms = t.center._prepare, [APPROVAL_TTL_MS - 1, 1, 0]
+
+    def prepare_slowly(request_):
+        prepared = prepare(request_)
+        t.clock.advance(wait_ms.pop(0))
+        return prepared
+
+    monkeypatch.setattr(t.center, "_prepare", prepare_slowly)
+    assert t.center.submit(request).approval_id == first  # 1 ms before the deadline
+    late = t.center.submit(request)
+    assert (late.status, late.reason_code, late.approval_id) == ("refused", "approval_expired", None)
+    fresh = t.center.submit(request)
+    assert fresh.status == "pending_approval" and fresh.approval_id != first
+    assert t.center.store.approval(first)["status"] == "expired" and len(t.center.backoffice) == 0
 
 
 def test_the_fingerprint_is_checked_when_the_approval_is_consumed(t, monkeypatch):
@@ -788,6 +812,101 @@ def test_a_stalled_writer_never_adds_a_second_record(t, monkeypatch, stalled_at,
         other.close()
 
 
+@pytest.mark.parametrize("paused_at", ["before_write", "after_write"])
+def test_a_stale_reconciliation_does_not_disturb_an_active_replay(t, monkeypatch, paused_at):
+    """One operator's reconciliation pauses just before it looks at the claim of attempt 1.
+
+    Meanwhile another operator tries to reconcile the same attempt and to start attempt 2, which
+    stops between its claim and its write, or between its write and completing its claim.
+    """
+    die_in(t, monkeypatch, t.center.idempotency, "claim", after=True)
+    t.clock.advance(RECONCILE_GRACE_MS)
+    request = work_order(priority="P3")
+    execution_id = str(t.center.submit(request).execution_id)
+    act = (GM, t.credentials[GM], execution_id, "x")
+    other = ControlCenter(t.directory, clock=t.clock)
+    other.store._db.execute("PRAGMA busy_timeout = 0")  # report a held lock at once instead of waiting
+    paused, resume = threading.Event(), threading.Event()
+    replays, blocked = [], []
+
+    def pause(stage):
+        if stage == paused_at:
+            paused.set()
+            assert resume.wait(30)
+
+    other.fault = pause
+    peek = t.center.idempotency.peek
+
+    with ThreadPoolExecutor(1) as pool:
+
+        def start_replay():
+            replays.append(pool.submit(other.replay_dead_letter, *act))
+            assert paused.wait(30)
+
+        def peek_late(*args):
+            try:
+                other.reconcile_pending_write(*act)
+                start_replay()
+            except sqlite3.OperationalError as exc:
+                blocked.append(str(exc))
+            return peek(*args)
+
+        monkeypatch.setattr(t.center.idempotency, "peek", peek_late)
+        try:
+            try:
+                stale = t.center.reconcile_pending_write(*act).status
+            except ControlRefused as exc:
+                stale = exc.code
+            monkeypatch.undo()
+            if not replays:
+                start_replay()
+            running = t.center.store.execution(execution_id)
+            claim = t.center.idempotency.peek(running["scope_key"], engine._fingerprint(running))
+            late = code_of(lambda: t.center.reconcile_pending_write(*act))
+        finally:
+            resume.set()
+        replayed = replays[0].result(30)
+    try:
+        assert (replayed.status, replayed.reason_code) == ("executed", "written_once")
+        assert claim is not None and claim.status == "pending"  # attempt 2 kept its claim
+        assert blocked == ["database is locked"] and stale == "dead_lettered"
+        assert late == "write_may_be_in_flight"
+        execution = t.center.store.execution(execution_id)
+        assert (execution["status"], execution["attempts"]) == ("succeeded", 2)
+        assert t.center.submit(request).status == "deduplicated"
+        assert len(t.center.backoffice) == 1 and t.center.store.spent("global") == 250_000
+        assert "result_not_recorded" not in reasons(t)
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("written", [False, True], ids=["no_record", "record_exists"])
+def test_a_reconciliation_that_dies_halfway_can_be_repeated(t, monkeypatch, written):
+    """The process dies after it settled the claim and before the control store commits."""
+    die_in(t, monkeypatch, t.center.backoffice, "write", after=written)
+    t.clock.advance(RECONCILE_GRACE_MS)
+    request = work_order(priority="P3")
+    act = (GM, t.credentials[GM], str(t.center.submit(request).execution_id), "x")
+    settle = t.center._settle_claim
+
+    def settle_then_die(execution):
+        settle(execution)
+        raise ProcessDied
+
+    monkeypatch.setattr(t.center, "_settle_claim", settle_then_die)
+    with pytest.raises(ProcessDied):
+        t.center.reconcile_pending_write(*act)
+    monkeypatch.undo()
+    t.restart()
+    assert t.center.store.execution(act[2])["status"] == "executing"
+    assert code_of(lambda: t.center.replay_dead_letter(*act)) == "write_status_unknown"
+    assert t.center.reconcile_pending_write(*act).status == ("executed" if written else "dead_lettered")
+    if not written:
+        assert t.center.replay_dead_letter(*act).status == "executed"
+    assert t.center.submit(request).status == "deduplicated"
+    assert len(t.center.backoffice) == 1 and t.center.store.spent("global") == 250_000
+
+
 def test_a_failure_while_recording_the_result_is_reported_as_unknown(t, monkeypatch):
     def locked(*_args):
         raise sqlite3.OperationalError("database is locked")
@@ -812,3 +931,12 @@ def test_every_step_is_audited(t):
     ]
     assert entries[2].actor == GM and entries[2].subject_id == approval_id
     assert entries[0].detail["rule_ids"] == ["approve-urgent-work-order"]
+    assert entries[0].detail["policy_fingerprint"] == t.center.gateway.policy_fingerprint
+
+
+def test_a_forbidden_request_is_audited_with_the_fingerprint_of_the_rules_that_decided(t):
+    t.center.gateway = drifted(PolicyRule("stop", "forbid", "work_orders_paused"))
+    assert t.center.submit(work_order()).reason_code == "work_orders_paused"
+    (entry,) = [e for e in t.center.store.audit_entries() if e.event == "policy_decision"]
+    assert entry.detail["policy_fingerprint"] == t.center.gateway.policy_fingerprint
+    assert entry.detail["policy_fingerprint"] != PolicyGateway().policy_fingerprint
