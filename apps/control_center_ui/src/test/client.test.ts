@@ -1,0 +1,233 @@
+import { describe, expect, it } from 'vitest'
+import { ApiClientError, api } from '../api/client'
+import {
+  approvedApproval,
+  envelope,
+  executedOutcome,
+  json,
+  mockApi,
+  overviewFixture,
+  pendingApproval,
+  succeededExecution,
+} from './fixtures'
+
+const signal = new AbortController().signal
+const session = {
+  operatorId: 'operator:gm-downtown',
+  credential: 'icop_test_secret_value_do_not_leak',
+}
+
+describe('Control Center API client', () => {
+  it.each([401, 403, 404, 409, 422, 503])(
+    'preserves code, message, and HTTP %i from error envelopes',
+    async (status) => {
+      mockApi(() => envelope('sample_code', 'Sample failure.', status))
+      await expect(api.overview(signal)).rejects.toMatchObject({
+        name: 'ApiClientError',
+        code: 'sample_code',
+        message: 'Sample failure.',
+        status,
+      })
+    },
+  )
+
+  it('rejects responses missing synthetic: true and handles non-JSON proxy errors', async () => {
+    mockApi(() => new Response('proxy unavailable', { status: 503 }))
+    await expect(api.health(signal)).rejects.toMatchObject({
+      name: 'ApiClientError',
+      code: 'http_error',
+      status: 503,
+      message: 'Control Center API is unavailable.',
+    })
+
+    mockApi(() => new Response('<html>Vite page</html>', { status: 200 }))
+    await expect(api.health(signal)).rejects.toMatchObject({
+      name: 'ApiClientError',
+      code: 'invalid_response',
+      status: 200,
+    })
+
+    mockApi(() => json({ status: 'ok', synthetic: false }))
+    await expect(api.health(signal)).rejects.toMatchObject({
+      name: 'ApiClientError',
+      code: 'invalid_response',
+      status: 200,
+    })
+  })
+
+  it.each([
+    ['empty', () => new Response(null, { status: 500 })],
+    ['plain-text', () => new Response('proxy error', { status: 500 })],
+    ['non-envelope JSON', () => new Response('{}', { status: 500 })],
+  ])('reports an offline API when proxy returns an %s HTTP 500', async (_, respond) => {
+    mockApi(respond)
+    await expect(api.overview(signal)).rejects.toMatchObject({
+      name: 'ApiClientError',
+      code: 'offline',
+      status: 500,
+      message: 'Cannot reach the local Control Center API.',
+    })
+  })
+
+  it('preserves a genuine HTTP 500 error envelope and maps network errors to offline', async () => {
+    mockApi(() => envelope('internal_error', 'Database locked.', 500))
+    await expect(api.overview(signal)).rejects.toMatchObject({
+      name: 'ApiClientError',
+      code: 'internal_error',
+      status: 500,
+      message: 'Database locked.',
+    })
+
+    mockApi(() => Promise.reject(new TypeError('Failed to fetch')))
+    await expect(api.overview(signal)).rejects.toMatchObject({
+      name: 'ApiClientError',
+      code: 'offline',
+      status: null,
+      message: 'Cannot reach the local Control Center API.',
+    })
+  })
+
+  it('sends operator headers and Content-Type on operator mutations and never leaks credentials on error', async () => {
+    const fetchMock = mockApi((url) => {
+      if (url.pathname.endsWith('/approve')) {
+        return json({ synthetic: true, approval: approvedApproval })
+      }
+      if (url.pathname.endsWith('/deny')) {
+        return envelope('operator_authentication_failed', 'Invalid operator credentials.', 401)
+      }
+      if (url.pathname.includes('/kill-switches/')) {
+        return json({ synthetic: true, kill_switch: overviewFixture.kill_switches[1] })
+      }
+      if (url.pathname.includes('/budgets/')) {
+        return json({ synthetic: true, budget: overviewFixture.budgets[1] })
+      }
+      if (url.pathname.endsWith('/replay') || url.pathname.endsWith('/reconcile')) {
+        return json({ synthetic: true, outcome: executedOutcome, execution: succeededExecution })
+      }
+    })
+
+    await api.approveApproval('apr/01?', 'Approved by GM', session, signal)
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/approvals/apr%2F01%3F/approve', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Operator-Id': session.operatorId,
+        'X-Operator-Credential': session.credential,
+      },
+      body: JSON.stringify({ reason: 'Approved by GM' }),
+      signal,
+    })
+
+    let caught: unknown
+    try {
+      await api.denyApproval(pendingApproval.approval_id, 'No', session, signal)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(ApiClientError)
+    expect(JSON.stringify(caught)).not.toContain(session.credential)
+    expect(String(caught)).not.toContain(session.credential)
+
+    await api.setKillSwitch('downtown', true, 'Drill', session, signal)
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/kill-switches/downtown', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Operator-Id': session.operatorId,
+        'X-Operator-Credential': session.credential,
+      },
+      body: JSON.stringify({ engaged: true, reason: 'Drill' }),
+      signal,
+    })
+
+    await api.setBudgetCap('global', 12.5, 'Monthly increase', session, signal)
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/budgets/global', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Operator-Id': session.operatorId,
+        'X-Operator-Credential': session.credential,
+      },
+      body: JSON.stringify({ cap_usd: 12.5, reason: 'Monthly increase' }),
+      signal,
+    })
+
+    await api.reconcileExecution('exe/01', 'Checked ledger', session, signal)
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/executions/exe%2F01/reconcile', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Operator-Id': session.operatorId,
+        'X-Operator-Credential': session.credential,
+      },
+      body: JSON.stringify({ reason: 'Checked ledger' }),
+      signal,
+    })
+
+    await api.replayExecution('exe/02', 'Upstream restored', session, signal)
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/executions/exe%2F02/replay', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Operator-Id': session.operatorId,
+        'X-Operator-Credential': session.credential,
+      },
+      body: JSON.stringify({ reason: 'Upstream restored' }),
+      signal,
+    })
+  })
+
+  it('sends Content-Type without operator headers for submitRequest and executeApproval', async () => {
+    const fetchMock = mockApi(() => json({ synthetic: true, outcome: executedOutcome }))
+    const payload = {
+      agent_id: 'agent:triage-bot',
+      caller_role: 'club_staff' as const,
+      caller_club_id: 'downtown' as const,
+      tool_name: 'get_incident',
+      arguments: { incident_id: 'INC-1002' },
+      idempotency_key: null,
+    }
+
+    await api.submitRequest(payload, signal)
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/requests/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    })
+
+    await api.executeApproval('apr_01', payload, signal)
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/approvals/apr_01/execute', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    })
+  })
+
+  it('builds filtered list queries omitting empty filters', async () => {
+    const fetchMock = mockApi()
+    await api.approvals({ status: 'pending', club_id: '', tool_name: 'create_work_order' }, 25, 25, signal)
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/approvals?status=pending&tool_name=create_work_order&limit=25&offset=25',
+      { signal },
+    )
+
+    await api.executions({ status: 'dead_letter', club_id: 'westside' }, 0, 25, signal)
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/executions?status=dead_letter&club_id=westside&limit=25&offset=0',
+      { signal },
+    )
+
+    await api.audit(
+      { event: 'approval_decided', outcome: '', club_id: 'downtown', tool_name: '' },
+      50,
+      25,
+      signal,
+    )
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/audit?event=approval_decided&club_id=downtown&limit=25&offset=50',
+      { signal },
+    )
+  })
+})
