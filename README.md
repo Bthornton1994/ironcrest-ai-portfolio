@@ -8,7 +8,7 @@ One monorepo, one shared engineering spine, four projects that solve the same fi
 
 | # | Project | Status | What it proves |
 | --- | --- | --- | --- |
-| 1 | **AI Evaluation Lab** (`apps/eval_lab`) | Slice E1 built | Versioned eval datasets, dual grading (deterministic invariants + calibrated judge), router cost/latency benchmark, release gates that provably fail on seeded defects |
+| 1 | **AI Evaluation Lab** (`apps/eval_lab`, `apps/eval_lab_api`, `apps/eval_lab_ui`) | Built (CLI, API & UI) | Versioned eval datasets, dual grading (deterministic invariants + calibrated judge), router cost/latency benchmark, release gates that provably fail on seeded defects |
 | 2 | Agent Control Center | Planned | Operating the triage agent: traces, approvals, dead-letter replay, budgets |
 | 3 | Private Document Assistant | Planned | ACL-aware retrieval over SOPs with Postgres + pgvector parity |
 | 4 | Growth Intelligence Workbench | Planned | Member-retention analytics on the same synthetic world |
@@ -49,6 +49,36 @@ uv run eval-lab prove-gates
 
 Provenance is strict by default: an unknown git SHA always blocks the provenance gate, and so does a dirty working tree. Commit first, or pass `--allow-dirty` to either command for local iteration; the artifacts then record `git_dirty: true` and `allow_dirty: true`.
 
+### Local API & UI
+
+Also requires Node 24 and [pnpm](https://pnpm.io/) 10. Run the two `eval-lab` commands above first: the API reads their artifacts.
+
+```sh
+uv run eval-lab-api
+```
+
+In a second terminal:
+
+```sh
+pnpm --dir apps/eval_lab_ui install --frozen-lockfile
+pnpm --dir apps/eval_lab_ui dev
+```
+
+Open <http://127.0.0.1:5173>. To serve the production build at <http://127.0.0.1:4173> instead, run `build` and then `preview`:
+
+```sh
+pnpm --dir apps/eval_lab_ui build
+pnpm --dir apps/eval_lab_ui preview
+```
+
+Frontend checks:
+
+```sh
+pnpm --dir apps/eval_lab_ui typecheck
+pnpm --dir apps/eval_lab_ui test
+pnpm --dir apps/eval_lab_ui build
+```
+
 ## AI Evaluation Lab, Slice E1
 
 - **Dataset** `ironcrest_eval_v1.json` v1.1.0: 48 cases — 14 normal, 8 abstention, 6 superseded-SOP, 6 ACL/exfiltration, 6 prompt-injection, 4 resilience (duplicate-delivery storm, 429 with Retry-After, timeout, breaker), 4 budget/schema.
@@ -70,12 +100,41 @@ Provenance is strict by default: an unknown git SHA always blocks the provenance
 
 Latency, TTFT, throughput, cache and cost figures are produced by a deterministic simulation with illustrative prices. They show how the lab measures trade-offs; they are not vendor benchmarks.
 
+## AI Evaluation Lab, Slice E2 (Local API & UI)
+
+![Gates & Proofs view with a SYNTHETIC DATA badge, commit 2634a9b5 clean and Baseline gate pass. Five release gates pass, and an eight-row proof table lists the clean control and seven seeded defects.](docs/screenshots/eval-lab-gates-proofs.png)
+
+### API
+
+- **Reads** the baseline, cases, trace spans and gate proof from `artifacts/`. The ledger is opened read-only.
+- **Runs** a simulation with `POST /api/v1/eval/run`, optionally with one seeded defect. Each run gets a new directory under `artifacts/api-runs` and never changes the baseline. One run at a time: a second request gets `409 eval_busy`. After 20 stored runs the API refuses more until the operator deletes some.
+- **Checks every request before its body is read**: the Host must be loopback or the configured host, a `POST` from a web page must come from an allowed local frontend, and a body may not exceed 4 KB.
+- **Threat model: one user, one process, on loopback.** There is no login. The checks protect against web pages, not against other programs on the machine, which can send any header or change the artifact files directly. Do not expose the API to a network. [ADR-012](docs/decision-log.md) records the request checks, the run-directory protections and what they do not cover.
+
+### UI
+
+- **Five views**: Gates & Proofs, Model Router, Judge Calibration, Cases & Traces, Defect Simulation. The `SYNTHETIC DATA` badge stays in the header on all of them.
+- **Offline**: React and TypeScript, with no external CDN, fonts or trackers.
+- **Failures stay visible**: a section that cannot load shows its error and a Retry button in place, and the header says `Unavailable` instead of a verdict.
+- **Simulations sit beside the baseline**: changed gates are marked, and the header keeps the baseline's result.
+
+![Cases & Traces view filtered to 14 normal cases on the routed tier, with case N01 open. All its checks pass, the rubric total is 100%, and the trace waterfall shows four spans, including a thin visible bar for the 0 ms context.assemble span.](docs/screenshots/eval-lab-case-trace.png)
+
+![Defect Simulation view after running disable_acl. Hard invariants and Quality threshold go from pass in the Baseline column to fail in the Simulated column, marked Changed; the other three gates still pass. The header still shows Baseline gate pass.](docs/screenshots/eval-lab-defect-sim.png)
+
+### Not yet verified
+
+- The 35 Vitest tests run in jsdom, and their axe checks have contrast disabled because jsdom does not render.
+- Screen readers, forced-colors mode and non-Chromium browsers have not been tested.
+- Development was on Windows, so the two POSIX file-permission tests have not been run.
+
 ## Storage parity: SQLite now, Postgres + pgvector later
 
-Everything in this slice runs on SQLite. `infra/postgres/schema.sql` and `infra/docker-compose.yml` are **parity templates**: they describe the Postgres 16 + pgvector schema the later projects target, mirroring the SQLite ledger tables. They have **not** been executed — Docker and `psql` are not part of the Slice E1 toolchain, and no test touches them. Treat them as reviewed design, not verified infrastructure.
+Everything in Project 1 runs on SQLite. `infra/postgres/schema.sql` and `infra/docker-compose.yml` are **parity templates**: they describe the Postgres 16 + pgvector schema the later projects target, mirroring the SQLite ledger tables. They have **not** been executed — Docker and `psql` are not part of the Project 1 toolchain, and no test touches them. Treat them as reviewed design, not verified infrastructure.
 
 ## Docs
 
+- [Eval Lab walkthrough](docs/eval-lab-walkthrough.md)
 - [Discovery and scoping brief](docs/discovery-and-scoping-brief.md)
 - [Decision log](docs/decision-log.md)
 - [Agent rules](AGENTS.md)
