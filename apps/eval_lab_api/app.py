@@ -39,7 +39,7 @@ from eval_lab_api.models import (
     Runs,
     RunSpans,
 )
-from eval_lab_api.store import ApiError, ArtifactStore
+from eval_lab_api.store import MAX_RUNS, ApiError, ArtifactStore
 
 DEFAULT_ARTIFACTS_DIR = REPO_ROOT / "artifacts"
 ALLOWED_ORIGINS = (
@@ -122,6 +122,23 @@ class _RequestGuard:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        started = False
+
+        async def tracked(message: Message) -> None:
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self._checked(scope, receive, tracked)
+        except Exception as exc:
+            # Only the type: the message and traceback can hold paths or secrets. Nor is it raised again
+            # after the response has started, because the server would log all of it.
+            _log.error("Unexpected API failure: type=%s", type(exc).__name__)
+            if not started:
+                await _unexpected()(scope, receive, send)
+
+    async def _checked(self, scope: Scope, receive: Receive, send: Send) -> None:
         headers = Headers(scope=scope)
         # CORS only hides a response. A page elsewhere could still start a run.
         if scope["method"] == "POST" and not set(headers.getlist("origin")) <= set(ALLOWED_ORIGINS):
@@ -143,23 +160,7 @@ class _RequestGuard:
                 return
             body += chunk
             more = message.get("more_body", False)
-        await self._run(scope, _replay(bytes(body), receive), send)
-
-    async def _run(self, scope: Scope, receive: Receive, send: Send) -> None:
-        started = False
-
-        async def tracked(message: Message) -> None:
-            nonlocal started
-            started = started or message["type"] == "http.response.start"
-            await send(message)
-
-        try:
-            await self.app(scope, receive, tracked)
-        except Exception:
-            if started:
-                raise
-            _log.exception("Unexpected failure")
-            await _unexpected()(scope, receive, send)
+        await self.app(scope, _replay(bytes(body), receive), send)
 
 
 def _declared_length(headers: Headers) -> int:
@@ -272,8 +273,8 @@ def _router(store: ArtifactStore) -> APIRouter:
         if not run_lock.acquire(blocking=False):
             raise ApiError(409, "eval_busy", "Another evaluation is running.")
         try:
-            output_dir = store.new_run_dir()
-            report, _ = write_artifacts(output_dir, defects=(body.defect,) if body.defect else ())
+            with store.open_run_dir() as output_dir:
+                report, _ = write_artifacts(output_dir, defects=(body.defect,) if body.defect else ())
         finally:
             run_lock.release()
         return EvalRunResult(
@@ -289,7 +290,9 @@ def _router(store: ArtifactStore) -> APIRouter:
     return router
 
 
-def create_app(artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR, host: str = "127.0.0.1") -> FastAPI:
+def create_app(
+    artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR, host: str = "127.0.0.1", max_runs: int = MAX_RUNS
+) -> FastAPI:
     """The API over ``artifacts_dir``. It answers requests addressed to ``host`` or to loopback only."""
     app = FastAPI(
         title="Ironcrest AI Evaluation Lab",
@@ -324,5 +327,5 @@ def create_app(artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR, host: str = "127.0.0
     def unexpected(_: Request, __: Exception) -> JSONResponse:
         return _unexpected()
 
-    app.include_router(_router(store=ArtifactStore(artifacts_dir)))
+    app.include_router(_router(store=ArtifactStore(artifacts_dir, max_runs)))
     return app

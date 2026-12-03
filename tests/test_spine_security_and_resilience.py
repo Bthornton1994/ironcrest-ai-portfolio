@@ -169,6 +169,22 @@ def test_router_rejects_malformed_work_orders(override: dict) -> None:  # type: 
     assert (r.ok, r.error_code) == (False, "schema_validation_error")
 
 
+@pytest.mark.parametrize(
+    ("override", "fields"),
+    [
+        ({"priority": "ASAP"}, "priority"),
+        ({"summary": "", "asset_id": 42}, "asset_id, summary"),
+        *(({name: "x"}, "<extra>") for name in ("retry_count", "unexpected", "send_password_by_email", "do_not_reconcile")),
+        ({"do_not_reconcile": 1, "retry_count": 2}, "<extra>"),
+        ({"retry_count": 1, "priority": "ASAP"}, "<extra>, priority"),
+        ({"priority.level": 1, "<root>": 2, "": 3}, "<extra>"),
+    ],
+)
+def test_router_names_only_its_own_fields(override: dict, fields: str) -> None:  # type: ignore[type-arg]
+    r = _call(ToolCallRequest(tool_name="create_work_order", arguments={**GOOD_WO, **override}, role="club_staff"))
+    assert (r.error_code, r.error_message) == ("schema_validation_error", f"Invalid arguments: {fields}")
+
+
 def test_router_accepts_valid_work_order() -> None:
     r = _call(ToolCallRequest(tool_name="create_work_order", arguments=GOOD_WO, role="club_staff"))
     assert r.ok and r.output == {"work_order_id": "WO-1"}

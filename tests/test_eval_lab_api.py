@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import secrets
 import shutil
 import sqlite3
@@ -21,9 +22,10 @@ from fastapi.testclient import TestClient
 from eval_lab import cli, runner
 from eval_lab_api import app as app_module
 from eval_lab_api import server
+from eval_lab_api import store as store_module
 from eval_lab_api.app import ALLOWED_ORIGINS, DEFAULT_ARTIFACTS_DIR, MAX_BODY_BYTES, create_app
 from eval_lab_api.models import CaseItem, SeededDefectName
-from eval_lab_api.store import ApiError, ArtifactStore
+from eval_lab_api.store import MAX_RUNS, ApiError, ArtifactStore
 
 FAKE_SHA = "a" * 40
 PROVENANCE = {
@@ -83,6 +85,11 @@ def _results(artifacts: Path) -> dict[str, Any]:
 
 def _files(root: Path) -> dict[str, bytes]:
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def _entries(root: Path) -> dict[str, bytes | None]:
+    """Everything under ``root``, directories too, so that an empty one left behind shows."""
+    return {p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
 
 
 # ------------------------------------------------------------------ contract
@@ -282,7 +289,31 @@ def test_an_unexpected_failure_leaks_nothing_and_keeps_its_cors_headers(
         _assert_error(response, 503, "internal_error")
         assert "secret" not in response.text
         assert response.headers.get("access-control-allow-origin") == origin
-    assert "secret detail" in caplog.text  # the operator still sees the cause
+    ours = [r for r in caplog.records if r.name == app_module.__name__]
+    assert [r.getMessage() for r in ours] == ["Unexpected API failure: type=RuntimeError"] * 2
+    assert "secret" not in caplog.text and "Traceback" not in caplog.text
+
+
+@pytest.mark.parametrize("fail_on", ["receive", "http.response.body"])
+def test_a_failure_outside_the_endpoint_is_logged_by_type_only(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, fail_on: str
+) -> None:
+    sent: list[str] = []
+
+    async def receive() -> dict[str, Any]:
+        if fail_on == "receive":
+            raise RuntimeError("secret detail")
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Any) -> None:
+        sent.append(message["type"])
+        if message["type"] == fail_on:
+            raise RuntimeError("secret detail")
+
+    asyncio.run(create_app(tmp_path)(_scope("GET", "/health", {}), receive, send))  # raises nothing for the server to log
+    assert sent == ["http.response.start", "http.response.body"]
+    assert "Unexpected API failure: type=RuntimeError" in caplog.text
+    assert "secret" not in caplog.text and "Traceback" not in caplog.text
 
 
 def test_an_unexpected_failure_gives_an_untrusted_origin_no_cors_header(copy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -330,6 +361,15 @@ def test_cors_rejects_other_origins(client: TestClient, artifacts: Path, origin:
     assert _files(artifacts) == before
 
 
+def _scope(method: str, path: str, headers: dict[str, str]) -> dict[str, Any]:
+    raw = [(k.lower().encode(), v.encode()) for k, v in {"Host": "127.0.0.1:8000", **headers}.items()]
+    return {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "http",
+        "path": API + path, "raw_path": (API + path).encode(), "root_path": "", "query_string": b"", "headers": raw,
+        "client": None, "server": None,
+    }  # fmt: skip
+
+
 def _post_raw(root: Path, headers: dict[str, str], chunks: list[bytes]) -> tuple[int, dict[str, Any], dict[str, str], int]:
     """POST straight to the ASGI app. Returns status, body, headers and how many chunks the server took."""
     taken = 0
@@ -344,13 +384,7 @@ def _post_raw(root: Path, headers: dict[str, str], chunks: list[bytes]) -> tuple
     async def send(message: Any) -> None:
         sent.append(message)
 
-    path = f"{API}/eval/run"
-    raw = [(k.lower().encode(), v.encode()) for k, v in {"Host": "127.0.0.1:8000", **headers}.items()]
-    scope = {
-        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
-        "raw_path": path.encode(), "root_path": "", "query_string": b"", "headers": raw, "client": None, "server": None,
-    }  # fmt: skip
-    asyncio.run(create_app(root)(scope, receive, send))
+    asyncio.run(create_app(root)(_scope("POST", "/eval/run", headers), receive, send))
     body = json.loads(b"".join(m.get("body", b"") for m in sent))
     return sent[0]["status"], body, {k.decode(): v.decode() for k, v in sent[0]["headers"]}, taken
 
@@ -492,40 +526,178 @@ def test_links_out_of_the_artifacts_directory_are_not_followed(artifacts: Path, 
     for path in DATA_PATHS:
         assert client.get(API + path).status_code == 503
     _assert_error(client.post(f"{API}/eval/run", json={"defect": None}), 503, "storage_unavailable")
-    assert list(outside.iterdir()) == []
+    assert list(outside.rglob("*")) == []
+
+
+def _assert_no_run_dir(store: ArtifactStore, code: str = "storage_unavailable") -> None:
+    with pytest.raises(ApiError) as error, store.open_run_dir():
+        pytest.fail("the run directory was opened")
+    assert (error.value.status, error.value.code) == (503, code)
 
 
 def test_api_runs_may_not_be_a_link_to_the_baseline(copy: Path) -> None:
-    before = _files(copy / "e1-baseline")
+    before = _entries(copy / "e1-baseline")
     _link_dir(copy / "api-runs", copy / "e1-baseline")
-    with pytest.raises(ApiError) as error:
-        ArtifactStore(copy).new_run_dir()
-    assert error.value.code == "storage_unavailable"
-    assert _files(copy / "e1-baseline") == before
+    _assert_no_run_dir(ArtifactStore(copy))
+    assert _entries(copy / "e1-baseline") == before
 
 
-def test_a_link_swapped_in_after_the_first_check_is_not_used(copy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_artifacts_directory_may_not_become_a_link(copy: Path, tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
-    token = secrets.token_hex
+    store = ArtifactStore(copy)
+    copy.rename(tmp_path / "moved")
+    _link_dir(copy, outside)
+    _assert_no_run_dir(store)
+    assert list(outside.rglob("*")) == []
 
-    def swap(size: int) -> str:  # runs between the check of api-runs and the creation of the run directory
-        (copy / "api-runs").rename(copy / "moved")
-        _link_dir(copy / "api-runs", outside)
-        return token(size)
 
-    monkeypatch.setattr(secrets, "token_hex", swap)
-    _assert_error(_client(copy).post(f"{API}/eval/run", json={"defect": None}), 503, "storage_unavailable")
-    assert _files(outside) == {}
+def test_api_runs_may_not_be_a_file(copy: Path) -> None:
+    (copy / "api-runs").write_bytes(b"")
+    _assert_no_run_dir(ArtifactStore(copy))
+
+
+def _swap(directory: Path, outside: Path) -> None:
+    directory.rename(directory.with_name("moved"))
+    _link_dir(directory, outside)
+
+
+def _link_in_place(directory: Path, outside: Path) -> None:
+    """Turn an existing empty directory into a junction. Nothing is renamed or deleted."""
+    import _winapi
+
+    other = directory.with_name("other")
+    _winapi.CreateJunction(str(outside), str(other))
+    data = _reparse(other)
+    os.rmdir(other)
+    _reparse(directory, data)
+
+
+def _reparse(path: Path, data: bytes | None = None) -> bytes:
+    """Read, or with ``data`` set, what a junction points to."""
+    import ctypes
+    from ctypes import wintypes
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = wintypes.HANDLE
+    access, share, flags = 0x100 if data else 0x80, 0x7, 0x02200000  # attributes only, so no share mode can refuse it
+    handle = wintypes.HANDLE(k.CreateFileW(str(path), access, share, None, 3, flags, None))
+    try:
+        size, out = wintypes.DWORD(), ctypes.create_string_buffer(16384)
+        code, sent, room = (0x900A4, data, 0) if data else (0x900A8, None, len(out))
+        if not k.DeviceIoControl(handle, code, sent, len(data or b""), out, room, ctypes.byref(size), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return out.raw[: size.value]
+    finally:
+        k.CloseHandle(handle)
+
+
+ATTACKS = [_swap, *([_link_in_place] if sys.platform == "win32" else [])]
+
+
+@pytest.mark.parametrize("attack", ATTACKS)
+@pytest.mark.parametrize("step", ["_make_dir", "_occupy"])
+@pytest.mark.parametrize("target", [".", "api-runs"])
+def test_a_link_made_while_the_run_directory_is_created_gets_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attack: Any, step: str, target: str
+) -> None:
+    root, outside = tmp_path / "artifacts", tmp_path / "outside"
+    root.mkdir(mode=0o755)
+    outside.mkdir()
+    store = ArtifactStore(root)
+    victim = root / target
+    real = getattr(store_module, step)
+    results: list[str] = []
+
+    def attacked(path: Path, *args: Any, **kwargs: Any) -> None:
+        # Both steps write into ``victim``, after it was checked.
+        if not results and (path if step == "_occupy" else path.parent) == victim:
+            try:
+                attack(victim, outside)
+                results.append("done")
+            except OSError:
+                results.append("blocked")
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(store_module, step, attacked)
+    try:
+        with store.open_run_dir() as run_dir:
+            (run_dir / "result").write_bytes(b"x")
+            assert run_dir.resolve(strict=True) == run_dir
+    except ApiError as error:
+        assert error.code == "storage_unavailable"
+    assert len(results) == 1 and list(outside.rglob("*")) == []
+    if sys.platform == "win32" and (attack is _swap or step == "_make_dir"):
+        assert results == ["blocked"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="an open directory can be renamed on POSIX")
+def test_an_open_run_directory_cannot_be_moved_or_replaced(copy: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    store = ArtifactStore(copy)
+    with store.open_run_dir() as run_dir:
+        for directory in (run_dir, run_dir.parent, store.root, store.root.parent):
+            with pytest.raises(OSError):
+                directory.rename(directory.with_name("moved"))
+            with pytest.raises(OSError):
+                _link_in_place(directory, outside)
+            with pytest.raises(OSError):
+                directory.rmdir()
+        report, _ = app_module.write_artifacts(run_dir)  # SQLite works inside the pinned directories
+        assert report.overall == "pass"
+    assert list(outside.rglob("*")) == []
+    assert {p.name for p in run_dir.iterdir()} == {"report.md", "results.json", runner.LEDGER_FILE}
+    assert [p.name for p in run_dir.parent.iterdir()] == [run_dir.name]
+    run_dir.parent.rename(copy / "moved")  # everything is released afterwards
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no mode bits")
+@pytest.mark.parametrize("shared", [".", "api-runs"])
+def test_a_directory_that_others_can_write_to_is_refused(copy: Path, shared: str) -> None:
+    (copy / "api-runs").mkdir(mode=0o700)
+    (copy / shared).chmod(0o775)
+    _assert_no_run_dir(ArtifactStore(copy))
+    assert list((copy / "api-runs").iterdir()) == []
 
 
 def test_an_existing_run_directory_is_never_reused(copy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(secrets, "token_hex", lambda _: "0" * 16)
     store = ArtifactStore(copy)
-    assert store.new_run_dir() == store.root / "api-runs" / f"run-{'0' * 16}"
-    with pytest.raises(ApiError) as error:
-        store.new_run_dir()
-    assert error.value.code == "storage_unavailable"
+    with store.open_run_dir() as run_dir:
+        assert run_dir == store.root / "api-runs" / f"run-{'0' * 16}"
+    _assert_no_run_dir(store)
+
+
+def test_a_run_creates_a_missing_artifacts_directory(tmp_path: Path) -> None:
+    with ArtifactStore(tmp_path / "artifacts").open_run_dir() as run_dir:
+        assert run_dir.parent == tmp_path.resolve() / "artifacts" / "api-runs"
+
+
+def test_stored_runs_are_limited(copy: Path) -> None:
+    client = _client(copy, max_runs=2)
+    for _ in range(2):
+        assert client.post(f"{API}/eval/run", json={"defect": None}).status_code == 200
+    before = _entries(copy)
+    for _ in range(2):  # the lock was released
+        response = client.post(f"{API}/eval/run", json={"defect": None}, headers={"Origin": ALLOWED_ORIGINS[0]})
+        _assert_error(response, 503, "storage_quota_exceeded")
+        assert response.headers["access-control-allow-origin"] == ALLOWED_ORIGINS[0]
+    assert _entries(copy) == before
+    assert _get(client, "/health")["baseline_ready"] is True
+
+    shutil.rmtree(next((copy / "api-runs").iterdir()))
+    assert client.post(f"{API}/eval/run", json={"defect": None}).status_code == 200
+
+
+def test_twenty_runs_are_stored_by_default(copy: Path) -> None:
+    for i in range(19):
+        (copy / "api-runs" / f"run-{i}").mkdir(parents=True)
+    store = ArtifactStore(copy)
+    with store.open_run_dir():
+        pass
+    _assert_no_run_dir(store, "storage_quota_exceeded")
+    assert len(list((copy / "api-runs").iterdir())) == MAX_RUNS == 20
 
 
 # ------------------------------------------------------------------ eval/run

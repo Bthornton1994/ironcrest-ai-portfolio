@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import secrets
 import sqlite3
+import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from pydantic import ConfigDict, ValidationError
@@ -15,10 +18,14 @@ from contracts.models import EvalCaseResult, Strict, Tier, TraceSpan
 from eval_lab.runner import LEDGER_FILE
 from eval_lab_api.models import Baseline, GateProof, GateProofRow, Provenance, Run, RunOutcome, Runs, RunSpans
 
+if sys.platform == "win32":
+    from ctypes import wintypes
+
 BASELINE_RESULTS = Path("e1-baseline", "results.json")
 BASELINE_LEDGER = Path("e1-baseline", LEDGER_FILE)
 GATE_PROOF = Path("e1-gate-proof", "gate_proof.json")
 RUNS_DIR = "api-runs"
+MAX_RUNS = 20
 
 
 class ApiError(Exception):
@@ -50,8 +57,8 @@ class _StoredProof(Strict):
 
 
 class ArtifactStore:
-    def __init__(self, artifacts_dir: Path):
-        self.root = artifacts_dir.resolve()
+    def __init__(self, artifacts_dir: Path, max_runs: int = MAX_RUNS):
+        self.root, self.max_runs = artifacts_dir.resolve(), max_runs
 
     def _file(self, relative: Path, label: str) -> Path:
         """The real path of a known artifact; a link that leads out of the root counts as missing."""
@@ -152,24 +159,132 @@ class ArtifactStore:
 
     # -------------------------------------------------------------------- runs
 
-    def new_run_dir(self) -> Path:
-        """A fresh directory directly under ``<root>/api-runs``; neither may be a link elsewhere.
+    @contextmanager
+    def open_run_dir(self) -> Iterator[Path]:
+        """A fresh directory directly under ``<root>/api-runs``, pinned in place until the block ends.
 
-        The checks and the later writes go by path, so they do not stop someone who can already write to
-        the artifacts directory from swapping it in between. That person could edit the baseline directly.
+        The caller writes by path, so the directories on that path are held open and cannot be swapped for
+        links meanwhile. ADR-012 says what this does and does not stop on each platform.
         """
+        with ExitStack() as pins:
+            try:
+                path = self._new_run_dir(pins)
+            except OSError:
+                raise ApiError(503, "storage_unavailable", "The run directory cannot be created.") from None
+            yield path
+
+    def _new_run_dir(self, pins: ExitStack) -> Path:
+        name = f"run-{secrets.token_hex(8)}"
+        if not self.root.exists():
+            os.mkdir(self.root, 0o755)
+        root = _pin(self.root, pins)
+        _occupy(self.root, f".{name}.pin", pins)
         parent = self.root / RUNS_DIR
+        _make_dir(parent, root, exist_ok=True)
+        runs = _pin(parent, pins, root)
+        if len(os.listdir(parent)) >= self.max_runs:
+            raise ApiError(
+                503, "storage_quota_exceeded", "The maximum number of stored API evaluation runs has been reached."
+            )
+        _occupy(parent, f".{name}.pin", pins)
+        path = parent / name
+        _make_dir(path, runs)
+        _pin(path, pins, runs)
+        _occupy(path, ".pin", pins)
+        return path
+
+
+if sys.platform == "win32":
+    _LIST, _DELETE, _READ_ATTRIBUTES = 0x1, 0x10000, 0x80
+    _SHARE_READ, _SHARE_WRITE = 0x1, 0x2
+    _CREATE_NEW, _OPEN_EXISTING = 1, 3
+    _BACKUP_SEMANTICS, _OPEN_REPARSE_POINT, _DELETE_ON_CLOSE = 0x02000000, 0x00200000, 0x04000000
+    _DIRECTORY, _REPARSE_POINT = 0x10, 0x400
+    _INVALID_HANDLE = wintypes.HANDLE(-1).value
+
+    class _FileInformation(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("_rest", wintypes.DWORD * 12)]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )  # fmt: skip
+    _kernel32.GetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.POINTER(_FileInformation))
+    _kernel32.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+    def _open(path: Path, pins: ExitStack, access: int, disposition: int, flags: int) -> int:
+        """Open ``path`` itself, not what it links to, and check that it really is at that path.
+
+        Without FILE_SHARE_DELETE, Windows refuses to rename or delete it while the handle is open. That
+        needs list or delete access too: a handle for attributes alone blocks nothing.
+        """
+        handle = _kernel32.CreateFileW(
+            str(path), access, _SHARE_READ | _SHARE_WRITE, None, disposition, flags | _OPEN_REPARSE_POINT, None
+        )
+        if handle == _INVALID_HANDLE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        pins.callback(_kernel32.CloseHandle, handle)
+        buffer = ctypes.create_unicode_buffer(32768)
+        if not _kernel32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if _plain(buffer.value) != _plain(str(path)):
+            raise OSError("the path leads somewhere else")
+        return handle
+
+    def _plain(path: str) -> str:
+        if path.startswith("\\\\?\\UNC\\"):
+            path = "\\\\" + path[8:]
+        return os.path.normcase(path.removeprefix("\\\\?\\"))
+
+    def _pin(path: Path, pins: ExitStack, parent: int | None = None) -> int:
+        """Hold a real directory open so that it cannot be renamed, deleted or replaced."""
+        handle = _open(path, pins, _LIST | _READ_ATTRIBUTES, _OPEN_EXISTING, _BACKUP_SEMANTICS)
+        info = _FileInformation()
+        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if info.attributes & (_DIRECTORY | _REPARSE_POINT) != _DIRECTORY:
+            raise OSError("not a real directory")
+        return handle
+
+    def _occupy(directory: Path, name: str, pins: ExitStack) -> None:
+        """Keep a pinned directory from being empty, because an empty one can be made a junction in place.
+
+        Windows deletes the file when its handle closes, also if this process dies or the check in ``_open`` fails.
+        """
+        _open(directory / name, pins, _DELETE | _READ_ATTRIBUTES, _CREATE_NEW, _DELETE_ON_CLOSE)
+
+    def _make_dir(path: Path, parent: int, exist_ok: bool = False) -> None:
         try:
-            parent.mkdir(parents=True, exist_ok=True)
-            if parent.resolve(strict=True) != parent:
-                raise OSError("api-runs is a link")
-            path = parent / f"run-{secrets.token_hex(8)}"
-            path.mkdir()
-            if path.resolve(strict=True) != path:
-                raise OSError("the run directory is not where it was created")
-            return path
-        except OSError:
-            raise ApiError(503, "storage_unavailable", "The run directory cannot be created.") from None
+            os.mkdir(path)
+        except FileExistsError:
+            if not exist_ok:
+                raise
+
+else:
+
+    def _pin(path: Path, pins: ExitStack, parent: int | None = None) -> int:
+        """Hold a real directory open, and refuse one that another user could change."""
+        target = path if parent is None else path.name
+        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        pins.callback(os.close, fd)
+        held, named = os.fstat(fd), os.stat(path, follow_symlinks=False)
+        if held.st_uid != os.getuid() or held.st_mode & 0o022:
+            raise OSError("another user could change this directory")
+        if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) or path.resolve(strict=True) != path:
+            raise OSError("the path leads somewhere else")
+        return fd
+
+    def _occupy(directory: Path, name: str, pins: ExitStack) -> None:
+        """Nothing to do: a directory cannot be made a link in place here."""
+
+    def _make_dir(path: Path, parent: int, exist_ok: bool = False) -> None:
+        try:
+            os.mkdir(path.name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            if not exist_ok:
+                raise
 
 
 def _span(values: dict[str, object]) -> TraceSpan:

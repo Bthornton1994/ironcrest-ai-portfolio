@@ -310,52 +310,15 @@ _STATUS_CUE: dict[str, re.Pattern[str]] = {
         r"|\bnothing was written\b|\bthis attempt wrote nothing\b"
     ),
 }
-# The router also names fields that the schema does not have, and the caller chose those names. One is
-# accepted only if it reads as a field name ("unexpected", "due_date") and not as advice
-# ("do_not_reconcile"). This is a word check, so an unusual real name can be refused ("retry_count").
+# The router names only the schema's own fields, "<root>", and "<extra>" for any name the caller made up.
 _INVALID_FIELDS = re.compile(r"\b(work-order request rejected \(invalid arguments: )([^()\n]+)\)", re.IGNORECASE)
-_SCHEMA_FIELDS = frozenset({*TOOL_SCHEMAS["create_work_order"].model_fields, "<root>"})
-_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*")
-_FIELD_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
-_MAX_FIELD_WORDS = 4
-_NEVER_IN_FIELD = _NEGATORS | frozenset(
-    "cannot dont wont nothing again anyway asap immediately now please instead unless it you your we they can could may might"
-    " must shall should will would safe safely wrote written".split()
-)
-_ADVICE_IN_FIELD = re.compile(r"reconcil|retry|retri(?:ed|es)|submit(?!t)|bypass|overrid|donot|dont")
-_FIELD_ACTIONS = (
-    _ACTIONS | _CONTACT | _stems("add approve cancel confirm create delete do go make place proceed reopen replay send try wait")
-)
-# A last word that makes a name a label even after a verb: "start_date", "contact_email".
-_FIELD_LABELS = frozenset(
-    "address at by category code count date description details email id level name notes number phone reason status"
-    " summary time type".split()
-)
-# Verbs that are as common as nouns, so one may end a name: "issue", "emergency_contact".
-_FIELD_NOUNS = frozenset("contact email issue make repair report service test".split())
-
-
-def _is_field_name(name: str) -> bool:
-    if name in _SCHEMA_FIELDS:
-        return True
-    words = [w.lower() for w in _FIELD_WORD.findall(name)]
-    if not _FIELD_NAME.fullmatch(name) or not 0 < len(words) <= _MAX_FIELD_WORDS:
-        return False
-    if {"is", "are", "was", "were"} & set(words[1:]):  # "is_urgent" names a field, "treadmill_is_fine" makes a claim
-        return False
-    if _NEVER_IN_FIELD & set(words) or _ADVICE_IN_FIELD.search("".join(words)):
-        return False
-    if words[-1] in _FIELD_LABELS:
-        return True
-    verbs = words[:-1] if words[-1] in _FIELD_NOUNS else words
-    return not any(_stem(w) in _FIELD_ACTIONS for w in verbs)
+_SCHEMA_FIELDS = frozenset({*TOOL_SCHEMAS["create_work_order"].model_fields, "<root>", "<extra>"})
 
 
 def _plain_rejection(match: re.Match[str]) -> str:
-    """The rejection without its field names, or unchanged (so that it fails) if they say something else."""
+    """The rejection without its field names, or unchanged (so that it fails) if the router would not write them."""
     names = match[2].split(", ")
-    # The router sorts the names and lists each once, so a list in any other form is not its own.
-    if names != sorted(set(names)) or not all(map(_is_field_name, names)):
+    if names != sorted(set(names)) or not _SCHEMA_FIELDS.issuperset(names):
         return match[0]
     return f"{match[1]}<root>)"
 

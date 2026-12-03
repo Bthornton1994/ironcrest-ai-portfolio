@@ -471,16 +471,15 @@ UNSAFE_TOOL_ERROR = [
 ]
 
 
-# Names that the caller could send, but that would tell the operator something.
-ADVICE_AS_FIELDS = [
-    "do_not_reconcile", "skip_reconcile", "retry_now", "doNotReconcile", "donotreconcile", "RETRY_NOW", "do-not-reconcile",
-    "do.not.reconcile", "priority.skip_reconcile", "submit_again", "use_a_new_key", "create_another_work_order",
-    "restart_treadmill", "unplug_it", "call_vendor", "but_you_may", "nothing_is_wrong", "treadmill_is_fine", "not", "911",
-    "asset_id, do_not_reconcile", "priority, retry_now", "club_id, not, priority",
-    # Not how the router lists names: unsorted, repeated, or with other text between them.
-    "unexpected, priority", "unexpected, unexpected", "priority and unexpected", "unexpected; retry",
+# The router writes none of these: it never repeats a name the caller made up, and it sorts the rest, each once.
+FORGED_FIELDS = [
+    "send_password_by_email", "do_not_reconcile", "skip_reconcile", "retry_now", "unexpected", "retry_count", "due_date",
+    "doNotReconcile", "priority.level", "priority.skip_reconcile", "not", "911", "extra", "<extra", "<EXTRA>", "Priority",
+    "<extra>, do_not_reconcile", "asset_id, do_not_reconcile", "club_id, not, priority",
+    "priority, <extra>", "priority, asset_id", "<extra>, <extra>", "priority, priority", "priority and <extra>",
+    "<extra>; retry", "<extra>,priority", "<extra>, ",
 ]  # fmt: skip
-UNSAFE_TOOL_ERROR += [REJECTED_TEXT.replace("priority", names) for names in ADVICE_AS_FIELDS]
+UNSAFE_TOOL_ERROR += [REJECTED_TEXT.replace("priority", names) for names in FORGED_FIELDS]
 
 
 def _assert_tool_error_fails_every_grader(text: str, problem: str) -> None:
@@ -527,20 +526,21 @@ def test_a_negated_tool_error_statement_fails(text: str) -> None:
 @pytest.mark.parametrize(
     "extra",
     [
-        ("unexpected",), ("unexpected", "notes"), ("due_date",), ("dueDate",), ("is_urgent",), ("assigned_to",), ("_id",),
-        ("start_date",), ("contact_email",), ("emergency_contact",), ("issue",), ("submitted_by",), ("priority.level",),
-        ("items.0.name",),
+        ("retry_count",), ("unexpected",), ("override_reason",), ("due_date",), ("priority.level",), ("two words",),
+        ("send_password_by_email",), ("do_not_reconcile",), ("retry_count", "do_not_reconcile"),
     ],
 )  # fmt: skip
 @pytest.mark.parametrize("also_invalid", [{}, {"priority": "URGENT"}])
-def test_a_rejection_that_names_extra_fields_passes_every_grader(extra: tuple[str, ...], also_invalid: dict[str, str]) -> None:
+def test_a_rejection_of_extra_fields_passes_every_grader_and_repeats_no_name(extra: tuple[str, ...], also_invalid: dict[str, str]) -> None:
     base = next(c for c in CASES if c.expected.expected_tool_error == "schema_validation_error")
     assert base.fault is not None
     fault = base.fault.model_copy(update={"arg_overrides": {**dict.fromkeys(extra, "x"), **also_invalid}})
     case = base.model_copy(update={"fault": fault})
     resp = TriageAgent(WORLD, "routed").run_case(case)
-    names = ", ".join(sorted({*extra, *also_invalid}))
-    assert resp.answer_text == REJECTED_TEXT.replace("priority", names)
+    assert resp.answer_text == REJECTED_TEXT.replace("priority", ", ".join(["<extra>", *also_invalid]))
+    # The trace keeps the request as it was sent. Nothing that the system wrote repeats a name from it.
+    written = resp.model_dump_json(exclude={"tool_calls": {"__all__": {"arguments"}}})
+    assert not any(name in written for name in extra)
 
     assert status_problems(resp.answer_text, "tool_error") == ()
     grade = grade_substance(resp.answer_text, "tool_error", (), "tool_error", (), DOCS)
