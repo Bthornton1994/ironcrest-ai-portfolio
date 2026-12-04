@@ -31,7 +31,7 @@ const tabs = [
 export function App() {
   const [refreshKey, setRefreshKey] = useState(0)
   const [manualRefreshPending, setManualRefreshPending] = useState(false)
-  const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null)
+  const [lastRefresh, setLastRefresh] = useState<number | 'incomplete' | null>(null)
   const health = useQuery(api.health, refreshKey)
   const overview = useQuery(api.overview, refreshKey)
   const proof = useQuery(api.controlProof, refreshKey)
@@ -62,11 +62,22 @@ export function App() {
   useEffect(() => {
     if (manualRefreshPending && overviewSettled && proofSettled) {
       setManualRefreshPending(false)
-      if (overview.state === 'ready' || proof.state === 'ready') {
-        setLastRefreshedAt(Date.now())
-      }
+      setLastRefresh(
+        overview.state === 'ready' && proof.state === 'ready' ? Date.now() : 'incomplete',
+      )
     }
   }, [manualRefreshPending, overviewSettled, proofSettled, overview.state, proof.state])
+
+  // A section Retry can recover after an incomplete refresh, so the message lasts only while one is in error.
+  const refreshStatus = manualRefreshPending
+    ? 'Refreshing…'
+    : lastRefresh === 'incomplete'
+      ? overview.state === 'error' || proof.state === 'error'
+        ? 'Refresh incomplete'
+        : ''
+      : lastRefresh !== null
+        ? `Updated ${formatUtcTime(lastRefresh)}`
+        : ''
 
   const bumpRefresh = useCallback(() => {
     setRefreshKey((current) => current + 1)
@@ -318,24 +329,23 @@ export function App() {
                 aria-live="polite"
                 aria-label="Refresh status"
               >
-                {manualRefreshPending
-                  ? 'Refreshing…'
-                  : lastRefreshedAt !== null
-                    ? `Updated ${formatUtcTime(lastRefreshedAt)}`
-                    : ''}
+                {refreshStatus}
               </span>
             </div>
           </form>
           <div className="session-meta">
-            <span id="operator-session-status" role="status" aria-label="Session status">
-              {session ? (
-                <>
-                  {sessionBadge} <code>{session.operatorId}</code> · {readable(session.role)} ·{' '}
-                  {session.clubId}
-                </>
-              ) : (
-                <span className="muted">No active operator session</span>
-              )}
+            <span role="status" aria-label="Session status">
+              {/* The label above would replace this text in the credential's accessible description. */}
+              <span id="operator-session-status">
+                {session ? (
+                  <>
+                    {sessionBadge} <code>{session.operatorId}</code> · {readable(session.role)} ·{' '}
+                    {session.clubId}
+                  </>
+                ) : (
+                  <span className="muted">No active operator session</span>
+                )}
+              </span>
             </span>
             <span className="muted">In memory only</span>
           </div>

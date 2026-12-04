@@ -78,6 +78,7 @@ main { padding-inline: clamp(1rem, 3vw, 2.5rem); }
   align-items: end;
   gap: .65rem 1rem;
 }
+.session-form .field { max-inline-size: 100%; min-inline-size: 0; }
 .refresh-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-inline-start: auto; }
 .refresh-status { font-size: .85rem; }
 .session-meta {
@@ -126,7 +127,8 @@ main { padding-inline: clamp(1rem, 3vw, 2.5rem); }
 .section-heading button { margin-inline-start: auto; }
 .role-hint { font-size: .875rem; color: var(--muted); margin-bottom: .5rem; }
 
-.table-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: .35rem; background: var(--surface); }
+/* Positioned so that the .sr-only labels inside scroll with the table instead of widening the page. */
+.table-scroll { position: relative; overflow-x: auto; border: 1px solid var(--border); border-radius: .35rem; background: var(--surface); }
 table { width: 100%; border-collapse: collapse; text-align: start; font-size: .9rem; }
 th, td { padding: .62rem .72rem; text-align: start; vertical-align: top; }
 thead { background: #eaf0f7; color: #304361; }
@@ -149,6 +151,10 @@ select, input[type="text"], input[type="password"], input[type="number"], textar
 }
 [aria-invalid="true"] { border-color: #9c222d; }
 select {
+  inline-size: 100%;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   appearance: none;
   background-image: linear-gradient(45deg, transparent 50%, var(--ink) 50%), linear-gradient(135deg, var(--ink) 50%, transparent 50%);
   background-position: right .93rem center, right .65rem center;
@@ -298,6 +304,31 @@ button.danger[aria-disabled="true"] { background: #8f4b52; border-color: #8f4b52
 
 details summary { width: fit-content; min-height: 1.5rem; font-weight: 600; }
 .args-summary { max-width: 22rem; overflow-wrap: anywhere; font-size: .86rem; }
+
+.compact-table :is(th, td) { padding-inline: .5rem; }
+.compact-table code { font-size: .82rem; }
+.wrap-cell { min-inline-size: 9rem; overflow-wrap: anywhere; }
+.audit-table summary { white-space: nowrap; }
+/* An open detail extends left, under the rest of its row, because its own column is narrow. */
+.audit-table .json-block { inline-size: 26rem; max-width: none; margin-block-start: 1.75rem; margin-inline-start: calc(100% - 26rem); }
+
+/* Nine columns must fit the 1188px that a 1280px window leaves, so the widths are fixed shares. */
+.approvals-table { table-layout: fixed; min-inline-size: 72rem; }
+.approvals-table :is(th, td) { overflow-wrap: anywhere; }
+.approvals-table th:nth-child(1) { inline-size: 10%; }
+.approvals-table th:nth-child(2) { inline-size: 8.5%; }
+.approvals-table th:nth-child(3) { inline-size: 12%; }
+.approvals-table th:nth-child(4) { inline-size: 7.5%; }
+.approvals-table th:nth-child(5) { inline-size: 12.5%; }
+.approvals-table th:nth-child(6) { inline-size: 10.5%; }
+.approvals-table th:nth-child(7) { inline-size: 9%; }
+.approvals-table th:nth-child(8) { inline-size: 16%; }
+.approvals-table th:nth-child(9) { inline-size: 14%; }
+.approvals-table .inline-action { flex-direction: column; align-items: stretch; }
+.approvals-table .inline-field { flex: none; }
+.approvals-table .inline-field input { inline-size: 100%; }
+.decision-buttons { display: flex; gap: .4rem; }
+.decision-buttons button { flex: 1 1 auto; padding-inline: .5rem; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (max-width: 52rem) {

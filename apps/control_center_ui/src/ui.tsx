@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { Fragment, useEffect, useRef, type ReactNode } from 'react'
 import { ApiClientError } from './api/client'
 import type { OutcomeModel } from './api/types'
 import type { Query } from './useQuery'
@@ -28,6 +28,20 @@ export function microUsdToInput(microUsd: number): string {
 export const formatPct = (pct: number) => `${pctFormat.format(pct)}%`
 export const readable = (value: string) => value.replaceAll('_', ' ')
 export const shortFingerprint = (value: string) => value.slice(0, 12)
+
+/** An identifier such as send_external_email that wraps after an underscore when its column is narrow. */
+export function WrappingCode({ value }: { value: string }) {
+  return (
+    <code>
+      {value.split(/(?<=_)/).map((part, index) => (
+        <Fragment key={index}>
+          {index > 0 && <wbr />}
+          {part}
+        </Fragment>
+      ))}
+    </code>
+  )
+}
 
 export function formatUtc(ms: number | null): string {
   if (ms == null) return '—'
@@ -207,10 +221,20 @@ export function QueryContent<T>({
   }
 }
 
-export function Table({ label, children }: { label: string; children: ReactNode }) {
+export function Table({
+  label,
+  className,
+  children,
+}: {
+  label: string
+  className?: string
+  children: ReactNode
+}) {
   return (
     <div className="table-scroll" role="region" aria-label={label} tabIndex={0}>
-      <table aria-label={label}>{children}</table>
+      <table className={className} aria-label={label}>
+        {children}
+      </table>
     </div>
   )
 }

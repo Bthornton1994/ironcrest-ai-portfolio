@@ -52,8 +52,14 @@ jobs:
         with:
           node-version: "24"
           cache: pnpm
-          cache-dependency-path: apps/eval_lab_ui/pnpm-lock.yaml
+          cache-dependency-path: |
+            apps/eval_lab_ui/pnpm-lock.yaml
+            apps/control_center_ui/pnpm-lock.yaml
       - run: pnpm --dir apps/eval_lab_ui install --frozen-lockfile
       - run: pnpm --dir apps/eval_lab_ui run typecheck
       - run: pnpm --dir apps/eval_lab_ui run test
       - run: pnpm --dir apps/eval_lab_ui run build
+      - run: pnpm --dir apps/control_center_ui install --frozen-lockfile
+      - run: pnpm --dir apps/control_center_ui run typecheck
+      - run: pnpm --dir apps/control_center_ui run test
+      - run: pnpm --dir apps/control_center_ui run build

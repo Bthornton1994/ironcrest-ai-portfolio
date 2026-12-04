@@ -160,7 +160,7 @@ export function ExecutionsView({
           if (error.status === 401 || error.code === 'operator_authentication_failed') {
             onAuthResult(requestGen, 'rejected')
           } else if (error.status === 409) {
-            headingRef.current?.focus()
+            if (requestGen === latestSessionGenRef.current) headingRef.current?.focus()
             onMutated()
           }
         }
@@ -242,7 +242,7 @@ export function ExecutionsView({
       )}
 
       {query.state === 'ready' && query.data.items.length > 0 && (
-        <Table label="Executions">
+        <Table label="Executions" className="compact-table">
           <thead>
             <tr>
               <th scope="col">Execution ID</th>
@@ -266,7 +266,7 @@ export function ExecutionsView({
               const record = backofficeRecordId(item)
               return (
                 <tr key={item.execution_id}>
-                  <th scope="row">
+                  <th scope="row" className="wrap-cell">
                     <code>{item.execution_id}</code>
                   </th>
                   <td>

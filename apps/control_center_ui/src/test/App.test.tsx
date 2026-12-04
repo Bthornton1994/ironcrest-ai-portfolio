@@ -1,4 +1,4 @@
-import { act, render, screen, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import axe from 'axe-core'
 import { describe, expect, it } from 'vitest'
@@ -753,9 +753,9 @@ describe('Agent Control Center UI', () => {
     const credInput = within(sessionBar).getByLabelText('Credential')
     expect(credInput).toHaveAttribute('aria-invalid', 'true')
     expect(credInput).toHaveAttribute('aria-describedby', 'operator-session-status')
-    expect(document.getElementById('operator-session-status')).toHaveTextContent(
-      'Credential rejected',
-    )
+    expect(credInput).toHaveAccessibleDescription(/Credential rejected/)
+    // Browsers describe with a label instead of the text, which the matcher above does not reproduce.
+    expect(document.getElementById('operator-session-status')).not.toHaveAttribute('aria-label')
 
     await user.click(tab('Approvals'))
     const approvalsPanel = screen.getByRole('tabpanel', { name: 'Approvals' })
@@ -1219,5 +1219,115 @@ describe('Agent Control Center UI', () => {
       SAFE_ERROR_MESSAGES.storage_unavailable,
     )
     expect(within(auditPanel).getByRole('heading', { level: 2, name: 'Audit' })).toHaveFocus()
+  })
+
+  it.each([
+    {
+      view: 'Approvals',
+      action: 'Approve',
+      id: pendingApproval.approval_id,
+      path: `/api/v1/approvals/${pendingApproval.approval_id}/approve`,
+      list: '/api/v1/approvals',
+      needsReason: true,
+    },
+    {
+      view: 'Approvals',
+      action: 'Execute Approved',
+      id: approvedApproval.approval_id,
+      path: `/api/v1/approvals/${approvedApproval.approval_id}/execute`,
+      list: '/api/v1/approvals',
+      needsReason: false,
+    },
+    {
+      view: 'Executions',
+      action: 'Replay',
+      id: deadLetterExecution.execution_id,
+      path: `/api/v1/executions/${deadLetterExecution.execution_id}/replay`,
+      list: '/api/v1/executions',
+      needsReason: true,
+    },
+  ])(
+    'refreshes $view after a late 409 on $action from an earlier session without moving focus',
+    async ({ view, action, id, path, list, needsReason }) => {
+      let resolveAction!: (response: Response) => void
+      const deferred = new Promise<Response>((resolve) => {
+        resolveAction = resolve
+      })
+      const fetchMock = mockApi((url, init) =>
+        url.pathname === path && init?.method === 'POST' ? deferred : undefined,
+      )
+      const listCalls = () =>
+        fetchMock.mock.calls.filter(([called]) => called.split('?')[0] === list).length
+
+      const user = userEvent.setup()
+      render(<App />)
+      await activateOperator(user, 'operator:gm-downtown', 'icop_session_a')
+      await user.click(tab(view))
+      const panel = screen.getByRole('tabpanel', { name: view })
+      await within(panel).findByRole('table', { name: view })
+      if (needsReason) {
+        await user.type(within(panel).getByLabelText(`Reason (required) for ${id}`), 'Session A')
+      }
+      await user.click(within(panel).getByRole('button', { name: `${action} ${id}` }))
+
+      await activateOperator(user, 'operator:compliance-lead', 'icop_session_b')
+      const credInput = screen.getByLabelText('Credential')
+      await user.click(credInput)
+      const before = listCalls()
+
+      await act(async () => {
+        resolveAction(envelope('approval_approved', 'Conflict.', 409))
+      })
+
+      expect(listCalls()).toBe(before + 1)
+      expect(credInput).toHaveFocus()
+    },
+  )
+
+  it.each(['/api/v1/overview', '/api/v1/control-proof'])(
+    'reports an incomplete manual refresh while %s is in error, and a time only when both load',
+    async (failingPath) => {
+      let failing = false
+      mockApi((url) =>
+        failing && url.pathname === failingPath
+          ? envelope('storage_unavailable', 'Offline.', 503)
+          : undefined,
+      )
+      const user = userEvent.setup()
+      render(<App />)
+      await screen.findByRole('table', { name: 'Kill switches' })
+      const status = screen.getByRole('status', { name: 'Refresh status' })
+      const refresh = screen.getByRole('button', { name: 'Refresh' })
+
+      failing = true
+      await user.click(refresh)
+      await waitFor(() => expect(status).toHaveTextContent(/^Refresh incomplete$/))
+
+      failing = false
+      await user.click(refresh)
+      await waitFor(() => expect(status).toHaveTextContent(/^Updated \d{2}:\d{2}:\d{2} UTC$/))
+    },
+  )
+
+  it('drops the incomplete refresh message once a section Retry recovers', async () => {
+    let failing = false
+    mockApi((url) =>
+      failing && url.pathname === '/api/v1/overview'
+        ? envelope('storage_unavailable', 'Offline.', 503)
+        : undefined,
+    )
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('table', { name: 'Kill switches' })
+    const status = screen.getByRole('status', { name: 'Refresh status' })
+
+    failing = true
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(status).toHaveTextContent('Refresh incomplete'))
+
+    failing = false
+    await user.click(screen.getByRole('button', { name: 'Retry overview' }))
+    await screen.findByRole('table', { name: 'Kill switches' })
+    expect(status).toBeEmptyDOMElement()
   })
 })
