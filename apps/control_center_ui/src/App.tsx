@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { api } from './api/client'
 import {
   DEFAULT_OPERATORS,
@@ -11,7 +11,13 @@ import { AuditView } from './AuditView'
 import { ExecutionsView } from './ExecutionsView'
 import { OverviewView } from './OverviewView'
 import { ProofsView } from './ProofsView'
-import { FingerprintDisclosure, StatusBadge, proofStatusSummary, readable } from './ui'
+import {
+  FingerprintDisclosure,
+  StatusBadge,
+  formatUtcTime,
+  proofStatusSummary,
+  readable,
+} from './ui'
 import { useQuery } from './useQuery'
 
 const tabs = [
@@ -24,6 +30,8 @@ const tabs = [
 
 export function App() {
   const [refreshKey, setRefreshKey] = useState(0)
+  const [manualRefreshPending, setManualRefreshPending] = useState(false)
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null)
   const health = useQuery(api.health, refreshKey)
   const overview = useQuery(api.overview, refreshKey)
   const proof = useQuery(api.controlProof, refreshKey)
@@ -32,6 +40,7 @@ export function App() {
   const [openedTabs, setOpenedTabs] = useState<Record<string, boolean>>({ overview: true })
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([])
   const credentialInputRef = useRef<HTMLInputElement | null>(null)
+  const sessionGenRef = useRef(0)
 
   const operators: readonly OperatorInfo[] =
     overview.state === 'ready' && overview.data.operators.length > 0
@@ -41,21 +50,38 @@ export function App() {
   const [selectedOperatorId, setSelectedOperatorId] = useState(DEFAULT_OPERATORS[0].operator_id)
   const [credentialInput, setCredentialInput] = useState('')
   const [session, setSession] = useState<OperatorSession | null>(null)
+  const [sessionGen, setSessionGen] = useState(0)
   const [sessionStatus, setSessionStatus] = useState<SessionVerificationState>('unverified')
   const [sessionError, setSessionError] = useState<{ text: string; seq: number } | null>(null)
+
+  const overviewSettled =
+    (overview.state === 'ready' && !overview.refreshing) || overview.state === 'error'
+  const proofSettled =
+    (proof.state === 'ready' && !proof.refreshing) || proof.state === 'error'
+
+  useEffect(() => {
+    if (manualRefreshPending && overviewSettled && proofSettled) {
+      setManualRefreshPending(false)
+      if (overview.state === 'ready' || proof.state === 'ready') {
+        setLastRefreshedAt(Date.now())
+      }
+    }
+  }, [manualRefreshPending, overviewSettled, proofSettled, overview.state, proof.state])
 
   const bumpRefresh = useCallback(() => {
     setRefreshKey((current) => current + 1)
   }, [])
 
   const handleManualRefresh = useCallback(() => {
+    setManualRefreshPending(true)
     setRefreshKey((current) => current + 1)
     if (health.state === 'error') health.retry()
     if (overview.state === 'error') overview.retry()
     if (proof.state === 'error') proof.retry()
   }, [health, overview, proof])
 
-  const handleAuthResult = useCallback((state: 'verified' | 'rejected') => {
+  const handleAuthResult = useCallback((generation: number, state: 'verified' | 'rejected') => {
+    if (generation !== sessionGenRef.current) return
     setSessionStatus(state)
   }, [])
 
@@ -109,6 +135,9 @@ export function App() {
     }
     const chosen =
       operators.find((item) => item.operator_id === selectedOperatorId) ?? operators[0]
+    const nextGen = sessionGenRef.current + 1
+    sessionGenRef.current = nextGen
+    setSessionGen(nextGen)
     setSession({
       operatorId: chosen.operator_id,
       credential: trimmed,
@@ -122,6 +151,9 @@ export function App() {
 
   function handleClearSession() {
     if (session === null) return
+    const nextGen = sessionGenRef.current + 1
+    sessionGenRef.current = nextGen
+    setSessionGen(nextGen)
     setSession(null)
     setSessionStatus('unverified')
     setCredentialInput('')
@@ -163,16 +195,26 @@ export function App() {
       <StatusBadge value="unverified" tone="neutral" label="Credential set (unverified)" />
     )
 
+  const credentialDescribedBy =
+    [
+      sessionError ? 'session-error' : null,
+      sessionStatus === 'rejected' ? 'operator-session-status' : null,
+    ]
+      .filter(Boolean)
+      .join(' ') || undefined
+
   const panels = [
     <OverviewView
       overview={overviewQuery}
       session={session}
+      sessionGen={sessionGen}
       onMutated={bumpRefresh}
       onAuthResult={handleAuthResult}
     />,
     openedTabs.approvals && (
       <ApprovalsView
         session={session}
+        sessionGen={sessionGen}
         refreshKey={refreshKey}
         onMutated={bumpRefresh}
         onAuthResult={handleAuthResult}
@@ -181,6 +223,7 @@ export function App() {
     openedTabs.executions && (
       <ExecutionsView
         session={session}
+        sessionGen={sessionGen}
         refreshKey={refreshKey}
         onMutated={bumpRefresh}
         onAuthResult={handleAuthResult}
@@ -248,7 +291,7 @@ export function App() {
                 autoComplete="off"
                 value={credentialInput}
                 aria-invalid={sessionError !== null || sessionStatus === 'rejected'}
-                aria-describedby={sessionError ? 'session-error' : undefined}
+                aria-describedby={credentialDescribedBy}
                 onChange={(event) => {
                   setCredentialInput(event.currentTarget.value)
                   if (sessionError) setSessionError(null)
@@ -265,12 +308,26 @@ export function App() {
             >
               Clear Session
             </button>
-            <button type="button" className="refresh-btn" onClick={handleManualRefresh}>
-              Refresh
-            </button>
+            <div className="refresh-controls">
+              <button type="button" onClick={handleManualRefresh}>
+                Refresh
+              </button>
+              <span
+                className="refresh-status muted"
+                role="status"
+                aria-live="polite"
+                aria-label="Refresh status"
+              >
+                {manualRefreshPending
+                  ? 'Refreshing…'
+                  : lastRefreshedAt !== null
+                    ? `Updated ${formatUtcTime(lastRefreshedAt)}`
+                    : ''}
+              </span>
+            </div>
           </form>
           <div className="session-meta">
-            <span role="status">
+            <span id="operator-session-status" role="status" aria-label="Session status">
               {session ? (
                 <>
                   {sessionBadge} <code>{session.operatorId}</code> · {readable(session.role)} ·{' '}

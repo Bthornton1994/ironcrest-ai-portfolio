@@ -110,18 +110,21 @@ export const SIMULATOR_PRESETS: readonly SimulatorPreset[] = [
 export function OverviewView({
   overview,
   session,
+  sessionGen,
   onMutated,
   onAuthResult,
 }: {
   overview: Query<OverviewResponse>
   session: OperatorSession | null
+  sessionGen: number
   onMutated: () => void
-  onAuthResult: (state: 'verified' | 'rejected') => void
+  onAuthResult: (generation: number, state: 'verified' | 'rejected') => void
 }) {
   const agents =
     overview.state === 'ready' && overview.data.agents.length > 0
       ? overview.data.agents
       : [...DEFAULT_AGENTS]
+  const overviewRefreshing = overview.state === 'ready' && overview.refreshing
 
   return (
     <>
@@ -133,12 +136,15 @@ export function OverviewView({
             <KillSwitchesSection
               switches={data.kill_switches}
               session={session}
+              sessionGen={sessionGen}
               onMutated={onMutated}
               onAuthResult={onAuthResult}
             />
             <BudgetsSection
               budgets={data.budgets}
+              overviewRefreshing={overviewRefreshing}
               session={session}
+              sessionGen={sessionGen}
               onMutated={onMutated}
               onAuthResult={onAuthResult}
             />
@@ -190,13 +196,15 @@ function KpiStrip({ counts }: { counts: OverviewResponse['counts'] }) {
 function KillSwitchesSection({
   switches,
   session,
+  sessionGen,
   onMutated,
   onAuthResult,
 }: {
   switches: KillSwitchItem[]
   session: OperatorSession | null
+  sessionGen: number
   onMutated: () => void
-  onAuthResult: (state: 'verified' | 'rejected') => void
+  onAuthResult: (generation: number, state: 'verified' | 'rejected') => void
 }) {
   const [reasons, setReasons] = useState<Partial<Record<ScopeId, string>>>({})
   const [busyScope, setBusyScope] = useState<ScopeId | null>(null)
@@ -205,6 +213,8 @@ function KillSwitchesSection({
   const [errorState, setErrorState] = useState<{ error: unknown; seq: number } | null>(null)
   const controllerRef = useRef<AbortController | null>(null)
   const reasonRefs = useRef<Partial<Record<ScopeId, HTMLInputElement | null>>>({})
+  const latestSessionGenRef = useRef(sessionGen)
+  latestSessionGenRef.current = sessionGen
 
   useEffect(() => () => controllerRef.current?.abort(), [])
 
@@ -214,6 +224,8 @@ function KillSwitchesSection({
 
   async function toggle(item: KillSwitchItem) {
     if (busyScope !== null) return
+    setStatusMsg('')
+    setErrorState(null)
     const reason = (reasons[item.scope] ?? '').trim()
     if (!session) {
       setInvalidScope(null)
@@ -227,34 +239,37 @@ function KillSwitchesSection({
       return
     }
 
+    const requestGen = sessionGen
     const controller = new AbortController()
     controllerRef.current = controller
     setBusyScope(item.scope)
     setInvalidScope(null)
-    setErrorState(null)
-    setStatusMsg('')
 
     try {
       const nextEngaged = !item.engaged
       await api.setKillSwitch(item.scope, nextEngaged, reason, session, controller.signal)
       if (!controller.signal.aborted) {
-        onAuthResult('verified')
-        setReasons((prev) => ({ ...prev, [item.scope]: '' }))
-        setStatusMsg(
-          `Kill switch ${item.scope} ${nextEngaged ? 'engaged' : 'disengaged'}.`,
-        )
+        onAuthResult(requestGen, 'verified')
+        if (requestGen === latestSessionGenRef.current) {
+          setReasons((prev) => ({ ...prev, [item.scope]: '' }))
+          setStatusMsg(
+            `Kill switch ${item.scope} ${nextEngaged ? 'engaged' : 'disengaged'}.`,
+          )
+        }
         onMutated()
       }
     } catch (error) {
       if (!controller.signal.aborted) {
         if (error instanceof ApiClientError) {
           if (error.status === 401 || error.code === 'operator_authentication_failed') {
-            onAuthResult('rejected')
+            onAuthResult(requestGen, 'rejected')
           } else if (error.status === 409) {
             onMutated()
           }
         }
-        setError(error)
+        if (requestGen === latestSessionGenRef.current) {
+          setError(error)
+        }
       }
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null
@@ -269,10 +284,15 @@ function KillSwitchesSection({
       </div>
       <p className="role-hint">
         Club managers act within their own club; corporate compliance is required for global kill
-        switches and budget caps.
+        switches, budget caps, and releasing a kill switch engaged by compliance.
       </p>
       {errorState != null && (
-        <ErrorStatus key={errorState.seq} id="kill-switches-error" error={errorState.error} />
+        <ErrorStatus
+          key={errorState.seq}
+          id="kill-switches-error"
+          error={errorState.error}
+          scrollOnMount
+        />
       )}
       <p className="notice" role="status">
         {statusMsg}
@@ -359,16 +379,21 @@ function KillSwitchesSection({
 
 function BudgetsSection({
   budgets,
+  overviewRefreshing,
   session,
+  sessionGen,
   onMutated,
   onAuthResult,
 }: {
   budgets: BudgetItem[]
+  overviewRefreshing: boolean
   session: OperatorSession | null
+  sessionGen: number
   onMutated: () => void
-  onAuthResult: (state: 'verified' | 'rejected') => void
+  onAuthResult: (generation: number, state: 'verified' | 'rejected') => void
 }) {
   const [caps, setCaps] = useState<Partial<Record<ScopeId, string>>>({})
+  const [pendingCaps, setPendingCaps] = useState<Partial<Record<ScopeId, string>>>({})
   const [reasons, setReasons] = useState<Partial<Record<ScopeId, string>>>({})
   const [busyScope, setBusyScope] = useState<ScopeId | null>(null)
   const [invalidField, setInvalidField] = useState<{
@@ -380,21 +405,44 @@ function BudgetsSection({
   const controllerRef = useRef<AbortController | null>(null)
   const capRefs = useRef<Partial<Record<ScopeId, HTMLInputElement | null>>>({})
   const reasonRefs = useRef<Partial<Record<ScopeId, HTMLInputElement | null>>>({})
+  const latestSessionGenRef = useRef(sessionGen)
+  latestSessionGenRef.current = sessionGen
+  const wasRefreshingRef = useRef(false)
+  const prevBudgetsRef = useRef(budgets)
 
   useEffect(() => () => controllerRef.current?.abort(), [])
+
+  useEffect(() => {
+    const budgetsChanged = prevBudgetsRef.current !== budgets
+    prevBudgetsRef.current = budgets
+    if (overviewRefreshing) {
+      wasRefreshingRef.current = true
+      return
+    }
+    if (wasRefreshingRef.current || budgetsChanged) {
+      wasRefreshingRef.current = false
+      setPendingCaps((current) => (Object.keys(current).length > 0 ? {} : current))
+    }
+  }, [overviewRefreshing, budgets])
 
   function setError(error: unknown) {
     setErrorState((current) => ({ error, seq: (current?.seq ?? 0) + 1 }))
   }
 
   async function updateCap(item: BudgetItem) {
-    if (busyScope !== null) return
+    if (busyScope !== null || pendingCaps[item.scope] !== undefined) return
+    setStatusMsg('')
+    setErrorState(null)
     if (!session) {
       setInvalidField(null)
       setError(new Error('Activate a compliance operator session before updating budget caps.'))
       return
     }
-    const rawCap = (caps[item.scope] ?? microUsdToInput(item.cap_micro_usd)).trim()
+    const rawCap = (
+      caps[item.scope] ??
+      pendingCaps[item.scope] ??
+      microUsdToInput(item.cap_micro_usd)
+    ).trim()
     const capUsd = Number(rawCap)
     if (rawCap === '' || !Number.isFinite(capUsd) || capUsd < 0) {
       setInvalidField({ scope: item.scope, field: 'cap' })
@@ -410,38 +458,43 @@ function BudgetsSection({
       return
     }
 
+    const requestGen = sessionGen
     const controller = new AbortController()
     controllerRef.current = controller
     setBusyScope(item.scope)
     setInvalidField(null)
-    setErrorState(null)
-    setStatusMsg('')
 
     try {
       const response = await api.setBudgetCap(item.scope, capUsd, reason, session, controller.signal)
       if (!controller.signal.aborted) {
-        onAuthResult('verified')
-        setReasons((prev) => ({ ...prev, [item.scope]: '' }))
+        onAuthResult(requestGen, 'verified')
+        const confirmedCap = microUsdToInput(response.budget.cap_micro_usd)
+        setPendingCaps((prev) => ({ ...prev, [item.scope]: confirmedCap }))
         setCaps((prev) => {
           const next = { ...prev }
           delete next[item.scope]
           return next
         })
-        setStatusMsg(
-          `Budget cap for ${item.scope} updated to ${usdFromMicro(response.budget.cap_micro_usd)}.`,
-        )
+        if (requestGen === latestSessionGenRef.current) {
+          setReasons((prev) => ({ ...prev, [item.scope]: '' }))
+          setStatusMsg(
+            `Budget cap for ${item.scope} updated to ${usdFromMicro(response.budget.cap_micro_usd)}.`,
+          )
+        }
         onMutated()
       }
     } catch (error) {
       if (!controller.signal.aborted) {
         if (error instanceof ApiClientError) {
           if (error.status === 401 || error.code === 'operator_authentication_failed') {
-            onAuthResult('rejected')
+            onAuthResult(requestGen, 'rejected')
           } else if (error.status === 409) {
             onMutated()
           }
         }
-        setError(error)
+        if (requestGen === latestSessionGenRef.current) {
+          setError(error)
+        }
       }
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null
@@ -455,7 +508,12 @@ function BudgetsSection({
         <h3 id="budgets-heading">Budgets</h3>
       </div>
       {errorState != null && (
-        <ErrorStatus key={errorState.seq} id="budgets-error" error={errorState.error} />
+        <ErrorStatus
+          key={errorState.seq}
+          id="budgets-error"
+          error={errorState.error}
+          scrollOnMount
+        />
       )}
       <p className="notice" role="status">
         {statusMsg}
@@ -482,10 +540,11 @@ function BudgetsSection({
             const clamped = Math.max(0, Math.min(100, Math.round(item.utilization_pct)))
             const fillTone = clamped >= 90 ? 'util-danger' : clamped >= 70 ? 'util-warn' : ''
             const isBusy = busyScope === item.scope
+            const isPendingRefresh = pendingCaps[item.scope] !== undefined
             const capInvalid = invalidField?.scope === item.scope && invalidField.field === 'cap'
             const reasonInvalid =
               invalidField?.scope === item.scope && invalidField.field === 'reason'
-            const defaultCap = microUsdToInput(item.cap_micro_usd)
+            const defaultCap = pendingCaps[item.scope] ?? microUsdToInput(item.cap_micro_usd)
             return (
               <tr key={item.scope}>
                 <th scope="row">
@@ -524,7 +583,7 @@ function BudgetsSection({
                         min="0"
                         step="any"
                         value={caps[item.scope] ?? defaultCap}
-                        readOnly={isBusy}
+                        readOnly={isBusy || isPendingRefresh}
                         aria-invalid={capInvalid}
                         aria-describedby={capInvalid ? 'budgets-error' : undefined}
                         onChange={(event) => {
@@ -546,7 +605,7 @@ function BudgetsSection({
                         type="text"
                         maxLength={280}
                         value={reasons[item.scope] ?? ''}
-                        readOnly={isBusy}
+                        readOnly={isBusy || isPendingRefresh}
                         aria-invalid={reasonInvalid}
                         aria-describedby={reasonInvalid ? 'budgets-error' : undefined}
                         onChange={(event) => {
@@ -559,10 +618,10 @@ function BudgetsSection({
                     <button
                       type="button"
                       aria-label={`Update cap for ${item.scope} budget`}
-                      aria-disabled={busyScope !== null}
+                      aria-disabled={busyScope !== null || isPendingRefresh}
                       onClick={() => void updateCap(item)}
                     >
-                      {isBusy ? 'Saving…' : 'Update cap'}
+                      {isBusy ? 'Saving…' : isPendingRefresh ? 'Refreshing…' : 'Update cap'}
                     </button>
                   </div>
                 </td>

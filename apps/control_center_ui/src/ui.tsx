@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { ApiClientError } from './api/client'
 import type { OutcomeModel } from './api/types'
 import type { Query } from './useQuery'
@@ -32,6 +32,10 @@ export const shortFingerprint = (value: string) => value.slice(0, 12)
 export function formatUtc(ms: number | null): string {
   if (ms == null) return '—'
   return `${new Date(ms).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '')} UTC`
+}
+
+export function formatUtcTime(ms: number): string {
+  return `${new Date(ms).toISOString().slice(11, 19)} UTC`
 }
 
 export function errorMessage(error: unknown): string {
@@ -140,15 +144,25 @@ export function ErrorStatus({
   error,
   label,
   id,
+  scrollOnMount = false,
   onRetry,
 }: {
   error: unknown
   label?: string
   id?: string
+  scrollOnMount?: boolean
   onRetry?: () => void
 }) {
+  const messageRef = useRef<HTMLParagraphElement | null>(null)
+
+  useEffect(() => {
+    if (scrollOnMount) {
+      messageRef.current?.scrollIntoView?.({ block: 'nearest' })
+    }
+  }, [scrollOnMount])
+
   const message = (
-    <p id={id} className="notice error" role="alert">
+    <p ref={messageRef} id={id} className="notice error" role="alert">
       {errorMessage(error)}
     </p>
   )

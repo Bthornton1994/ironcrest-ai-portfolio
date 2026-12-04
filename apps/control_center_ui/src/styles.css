@@ -19,6 +19,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
 button, select, summary { cursor: pointer; }
 button:disabled, button[aria-disabled="true"], select:disabled, input:disabled, textarea:disabled { cursor: default; }
 :focus-visible { outline: 3px solid #1b5bcd; outline-offset: 2px; }
+.masthead :focus-visible { outline-color: #fff; }
 code, pre { font-family: ui-monospace, Consolas, monospace; font-size: .9rem; }
 h1, h2, h3, h4, p, ul, dl, dd, pre { margin: 0; }
 h2 { font-size: 1.55rem; line-height: 1.25; margin-bottom: 1.15rem; }
@@ -44,7 +45,8 @@ h4 { font-size: 1rem; }
 .masthead-right { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin-inline-start: auto; }
 
 .fingerprint-disclosure { display: inline-block; vertical-align: top; }
-.fingerprint-disclosure summary { display: inline-flex; align-items: center; gap: .25rem; font-weight: 500; min-height: 1.5rem; }
+.fingerprint-disclosure summary { display: list-item; list-style: disclosure-closed inside; font-weight: 500; min-height: 1.5rem; }
+.fingerprint-disclosure[open] > summary { list-style: disclosure-open inside; }
 .full-hash { display: block; margin-top: .25rem; overflow-wrap: anywhere; word-break: break-all; max-width: 100%; }
 
 .badge {
@@ -76,7 +78,8 @@ main { padding-inline: clamp(1rem, 3vw, 2.5rem); }
   align-items: end;
   gap: .65rem 1rem;
 }
-.refresh-btn { margin-inline-start: auto; }
+.refresh-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-inline-start: auto; }
+.refresh-status { font-size: .85rem; }
 .session-meta {
   display: flex;
   flex-wrap: wrap;
@@ -298,7 +301,7 @@ details summary { width: fit-content; min-height: 1.5rem; font-weight: 600; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (max-width: 52rem) {
-  .masthead-right, .refresh-btn { margin-inline-start: 0; }
+  .masthead-right, .refresh-controls { margin-inline-start: 0; }
   .provenance-bar .provenance-item { padding-inline-start: 0; border: 0; }
   .inline-action { flex-direction: column; align-items: stretch; }
   .inline-field, .inline-field-compact { flex: 1 1 auto; }

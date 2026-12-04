@@ -31,14 +31,16 @@ const PAGE_LIMIT = 25
 
 export function ApprovalsView({
   session,
+  sessionGen,
   refreshKey,
   onMutated,
   onAuthResult,
 }: {
   session: OperatorSession | null
+  sessionGen: number
   refreshKey: number
   onMutated: () => void
-  onAuthResult: (state: 'verified' | 'rejected') => void
+  onAuthResult: (generation: number, state: 'verified' | 'rejected') => void
 }) {
   const [filters, setFilters] = useState<ApprovalFilters>({
     status: '',
@@ -57,6 +59,9 @@ export function ApprovalsView({
   const controllerRef = useRef<AbortController | null>(null)
   const headingRef = useRef<HTMLHeadingElement | null>(null)
   const reasonRefs = useRef<Record<string, HTMLInputElement | null>>({})
+  const latestSessionGenRef = useRef(sessionGen)
+  latestSessionGenRef.current = sessionGen
+  const prevStateRef = useRef<string>('loading')
 
   useEffect(() => () => controllerRef.current?.abort(), [])
 
@@ -65,6 +70,18 @@ export function ApprovalsView({
     [filters, offset],
   )
   const query = useQuery(loadApprovals, refreshKey, { keepPreviousData: true })
+
+  useEffect(() => {
+    const prev = prevStateRef.current
+    prevStateRef.current = query.state
+    if (
+      prev !== 'error' &&
+      query.state === 'error' &&
+      (document.activeElement === document.body || document.activeElement === null)
+    ) {
+      headingRef.current?.focus()
+    }
+  }, [query.state])
 
   useEffect(() => {
     if (
@@ -94,6 +111,8 @@ export function ApprovalsView({
   async function decide(item: ApprovalItem, decision: 'approve' | 'deny') {
     if (busyId !== null) return
     setLastOutcome(null)
+    setActionStatus('')
+    setActionErrorState(null)
     if (!session) {
       setInvalidId(null)
       setActionError(new Error('Activate an operator session before deciding approvals.'))
@@ -111,12 +130,11 @@ export function ApprovalsView({
       return
     }
 
+    const requestGen = sessionGen
     const controller = new AbortController()
     controllerRef.current = controller
     setBusyId(item.approval_id)
     setInvalidId(null)
-    setActionErrorState(null)
-    setActionStatus('')
 
     try {
       const response =
@@ -124,22 +142,27 @@ export function ApprovalsView({
           ? await api.approveApproval(item.approval_id, reason, session, controller.signal)
           : await api.denyApproval(item.approval_id, reason, session, controller.signal)
       if (!controller.signal.aborted) {
-        onAuthResult('verified')
-        setReasons((prev) => ({ ...prev, [item.approval_id]: '' }))
-        setActionStatus(`Approval ${response.approval.approval_id} ${response.approval.status}.`)
-        headingRef.current?.focus()
+        onAuthResult(requestGen, 'verified')
+        if (requestGen === latestSessionGenRef.current) {
+          setReasons((prev) => ({ ...prev, [item.approval_id]: '' }))
+          setActionStatus(`Approval ${response.approval.approval_id} ${response.approval.status}.`)
+          headingRef.current?.focus()
+        }
         onMutated()
       }
     } catch (error) {
       if (!controller.signal.aborted) {
         if (error instanceof ApiClientError) {
           if (error.status === 401 || error.code === 'operator_authentication_failed') {
-            onAuthResult('rejected')
+            onAuthResult(requestGen, 'rejected')
           } else if (error.status === 409) {
+            headingRef.current?.focus()
             onMutated()
           }
         }
-        setActionError(error)
+        if (requestGen === latestSessionGenRef.current) {
+          setActionError(error)
+        }
       }
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null
@@ -150,6 +173,8 @@ export function ApprovalsView({
   async function executeApproved(item: ApprovalItem) {
     if (busyId !== null) return
     setLastOutcome(null)
+    setActionStatus('')
+    setActionErrorState(null)
     const payload: SubmitRequest = {
       agent_id: item.agent_id,
       caller_role: item.caller_role,
@@ -163,8 +188,6 @@ export function ApprovalsView({
     controllerRef.current = controller
     setBusyId(item.approval_id)
     setInvalidId(null)
-    setActionErrorState(null)
-    setActionStatus('')
 
     try {
       const response = await api.executeApproval(item.approval_id, payload, controller.signal)
@@ -177,6 +200,7 @@ export function ApprovalsView({
     } catch (error) {
       if (!controller.signal.aborted) {
         if (error instanceof ApiClientError && error.status === 409) {
+          headingRef.current?.focus()
           onMutated()
         }
         setActionError(error)
@@ -256,6 +280,7 @@ export function ApprovalsView({
           key={actionErrorState.seq}
           id="approvals-action-error"
           error={actionErrorState.error}
+          scrollOnMount
         />
       )}
       <p className="notice" role="status">

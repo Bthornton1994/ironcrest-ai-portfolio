@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api/client'
 import { ALL_TOOLS, AUDIT_EVENTS, CLUBS, type AuditFilters, type ClubId } from './api/types'
 import {
@@ -22,12 +22,26 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
     tool_name: '',
   })
   const [offset, setOffset] = useState(0)
+  const headingRef = useRef<HTMLHeadingElement | null>(null)
+  const prevStateRef = useRef<string>('loading')
 
   const loadAudit = useCallback(
     (signal: AbortSignal) => api.audit(filters, offset, PAGE_LIMIT, signal),
     [filters, offset],
   )
   const query = useQuery(loadAudit, refreshKey, { keepPreviousData: true })
+
+  useEffect(() => {
+    const prev = prevStateRef.current
+    prevStateRef.current = query.state
+    if (
+      prev !== 'error' &&
+      query.state === 'error' &&
+      (document.activeElement === document.body || document.activeElement === null)
+    ) {
+      headingRef.current?.focus()
+    }
+  }, [query.state])
 
   useEffect(() => {
     if (
@@ -60,7 +74,9 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
 
   return (
     <>
-      <h2>Audit</h2>
+      <h2 ref={headingRef} tabIndex={-1}>
+        Audit
+      </h2>
       <fieldset className="filters">
         <legend className="sr-only">Filter audit entries</legend>
         <label className="field">

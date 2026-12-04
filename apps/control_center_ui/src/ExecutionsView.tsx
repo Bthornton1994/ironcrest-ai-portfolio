@@ -32,14 +32,16 @@ function backofficeRecordId(item: ExecutionItem): string {
 
 export function ExecutionsView({
   session,
+  sessionGen,
   refreshKey,
   onMutated,
   onAuthResult,
 }: {
   session: OperatorSession | null
+  sessionGen: number
   refreshKey: number
   onMutated: () => void
-  onAuthResult: (state: 'verified' | 'rejected') => void
+  onAuthResult: (generation: number, state: 'verified' | 'rejected') => void
 }) {
   const [filters, setFilters] = useState<ExecutionFilters>({ status: '', club_id: '' })
   const [offset, setOffset] = useState(0)
@@ -54,6 +56,9 @@ export function ExecutionsView({
   const controllerRef = useRef<AbortController | null>(null)
   const headingRef = useRef<HTMLHeadingElement | null>(null)
   const reasonRefs = useRef<Record<string, HTMLInputElement | null>>({})
+  const latestSessionGenRef = useRef(sessionGen)
+  latestSessionGenRef.current = sessionGen
+  const prevStateRef = useRef<string>('loading')
 
   useEffect(() => () => controllerRef.current?.abort(), [])
 
@@ -62,6 +67,18 @@ export function ExecutionsView({
     [filters, offset],
   )
   const query = useQuery(loadExecutions, refreshKey, { keepPreviousData: true })
+
+  useEffect(() => {
+    const prev = prevStateRef.current
+    prevStateRef.current = query.state
+    if (
+      prev !== 'error' &&
+      query.state === 'error' &&
+      (document.activeElement === document.body || document.activeElement === null)
+    ) {
+      headingRef.current?.focus()
+    }
+  }, [query.state])
 
   useEffect(() => {
     if (
@@ -91,6 +108,8 @@ export function ExecutionsView({
   async function runAction(item: ExecutionItem, action: 'reconcile' | 'replay') {
     if (busyId !== null) return
     setLastOutcome(null)
+    setActionStatus('')
+    setActionErrorState(null)
     if (!session) {
       setInvalidId(null)
       setActionError(
@@ -112,12 +131,11 @@ export function ExecutionsView({
       return
     }
 
+    const requestGen = sessionGen
     const controller = new AbortController()
     controllerRef.current = controller
     setBusyId(item.execution_id)
     setInvalidId(null)
-    setActionErrorState(null)
-    setActionStatus('')
 
     try {
       const response =
@@ -125,25 +143,30 @@ export function ExecutionsView({
           ? await api.reconcileExecution(item.execution_id, reason, session, controller.signal)
           : await api.replayExecution(item.execution_id, reason, session, controller.signal)
       if (!controller.signal.aborted) {
-        onAuthResult('verified')
-        setReasons((prev) => ({ ...prev, [item.execution_id]: '' }))
-        setLastOutcome(response.outcome)
-        setActionStatus(
-          `Execution ${response.execution.execution_id} ${action === 'reconcile' ? 'reconciled' : 'replayed'}: ${response.outcome.status}.`,
-        )
-        headingRef.current?.focus()
+        onAuthResult(requestGen, 'verified')
+        if (requestGen === latestSessionGenRef.current) {
+          setReasons((prev) => ({ ...prev, [item.execution_id]: '' }))
+          setLastOutcome(response.outcome)
+          setActionStatus(
+            `Execution ${response.execution.execution_id} ${action === 'reconcile' ? 'reconciled' : 'replayed'}: ${response.outcome.status}.`,
+          )
+          headingRef.current?.focus()
+        }
         onMutated()
       }
     } catch (error) {
       if (!controller.signal.aborted) {
         if (error instanceof ApiClientError) {
           if (error.status === 401 || error.code === 'operator_authentication_failed') {
-            onAuthResult('rejected')
+            onAuthResult(requestGen, 'rejected')
           } else if (error.status === 409) {
+            headingRef.current?.focus()
             onMutated()
           }
         }
-        setActionError(error)
+        if (requestGen === latestSessionGenRef.current) {
+          setActionError(error)
+        }
       }
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null
@@ -204,6 +227,7 @@ export function ExecutionsView({
           key={actionErrorState.seq}
           id="executions-action-error"
           error={actionErrorState.error}
+          scrollOnMount
         />
       )}
       <p className="notice" role="status">
