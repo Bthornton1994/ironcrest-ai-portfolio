@@ -180,3 +180,72 @@ Not covered on either platform: a process with the same user's rights can create
 **Logging.** An unexpected failure is logged as its exception type only, because a message or traceback can hold paths, data or secrets. This covers reading the body and sending the response too. A failure after the response has started is not raised again, because the server would log its traceback. The cost is that the operator must reproduce a failure to see its cause.
 
 **Consequences.** With `--host 0.0.0.0` the server listens on every interface but still refuses a request addressed to the machine's LAN name or address; give that name or address as `--host` instead. The checks protect against web pages, not against other programs on the machine, which can send any header.
+
+## ADR-013 — The Agent Control Center decides in code, and its SQLite back office stores at most one record per approval
+
+**Status:** accepted (Slice C1)
+
+**Context.** An agent that can open work orders and escalate incidents needs limits it cannot talk its way past: rules, a person's approval for the riskier actions, a stop button and a spending cap. Those limits must also survive a restart, and a crash must not turn one approval into two writes.
+
+**Decision: default deny.** `policy_guard/gateway.py` matches explicit rules on four conditions: the tool (`actions`), the caller's role (`roles`), whether the club that owns the record is the caller's own (`relations`) and the work-order priority (`priorities`). No rule looks at `agent_id`: `engine.py` checks it against the registered agents before the rules run, and binds it to the approval and the execution. Any matching forbid wins, then any approval requirement, then a permit, whatever the order of the rules. No match is a forbid. The owning club comes from the registry, not from the request, and a missing record is refused in the same way as another club's. The gateway computes `policy_fingerprint`, a SHA-256 of the version and the active rules that does not depend on their order. A test pins it to `POLICY_VERSION`, so a changed rule needs a new version. `ToolRouter` still validates every call behind the gateway. Its default allowlist, which Project 1 uses, is unchanged.
+
+**Decision: an approval covers one exact request, once.** It is bound to the agent, the caller's role and club, the tool, a SHA-256 of the cleaned arguments, the target club, the idempotency key, the policy version and the policy fingerprint, and it expires 15 minutes after the request. The agent must present the same request again. One transaction re-checks the binding, expiry, policy version, policy fingerprint, kill switch and budget, consumes the approval, reserves the simulated spend and records the execution. If any check fails, none of that is kept. Because the fingerprint comes from the rules, open approvals and replays are refused while the active rules differ from the ones they were decided under, even when somebody keeps the version name. The refusal does not cancel an approval: if the original rules return before it expires, it can be used again. Agents have no credentials, and operator actions accept only an enrolled `operator:` identity with its credential, which is stored as a salted PBKDF2 hash. Managers decide for their own club. Rate-card exports and budget caps need compliance, and a manager cannot release a stop that compliance set.
+
+**Decision: an uncertain write waits for a person.** Control state, idempotency claims and the back office are three files without a shared transaction. The order is: admit, claim the key, write, complete the claim, record success.
+
+The back office enforces the single record itself, because only it can do so in the transaction that writes. The request's scoped key (club, tool and idempotency key) is `UNIQUE` there. Each write also carries its attempt number, which goes up with every replay, and the back office refuses an attempt that has been revoked.
+
+| Failure | State | Way out |
+|---|---|---|
+| Error before the write | Claim released, spend returned, dead-lettered with its original key | An operator replays it; kill switch, budget, policy version and policy fingerprint are checked again |
+| Error once the write has started | `write_status_unknown`, claim kept | `reconcile_pending_write` |
+| Process death at any step after admission | Execution stays `executing`; a retry gets `write_status_unknown` | `reconcile_pending_write`, after 60 seconds |
+| Writer stalls, is reconciled, then continues | Its attempt is revoked. When it reaches the back office, the write is refused with `write_attempt_revoked`, whether or not the replay has run. A writer that stalled before claiming the key and continues after the replay has completed stops earlier, at `claim_already_held`, and reports `write_status_unknown` | An operator's replay, if it has not run yet; a revoked attempt can never write |
+
+Reconciliation takes its answer from the back-office record, not from the operator, and never adds a record. If the record exists, the execution succeeded. If it does not, the same `BEGIN IMMEDIATE` transaction that found nothing revokes the attempt. The request is then dead-lettered and can be replayed. Nothing retries a write automatically.
+
+The whole reconciliation, including the claim and the back office, runs inside one `BEGIN IMMEDIATE` transaction on the control store. A replay is admitted in such a transaction too, so a reconciliation that read one attempt cannot release or complete the claim of the next. There is no lease to expire: if the reconciling process dies, SQLite drops its lock, the execution is still unsettled, and reconciling it again gives the same answer. The cost is that other control decisions wait while a reconciliation uses the other two files.
+
+**Threat model.** This demonstrates separation of duties in a local CLI on synthetic data. It is not production authentication: there is no identity provider, OAuth, session, credential rotation, lockout or rate limit.
+
+- *Trusted host.* The host program states which agent is calling and for which role and club. Neither is authenticated. Callers are roles, not people, so nothing stops one person from being behind both the request and the approval.
+- *Same OS user.* Anyone who can write to the files is outside the boundary. The triggers stop an `UPDATE`, `DELETE` or `INSERT OR REPLACE` on the audit log, but such a user can drop them. Opening the control store or the back office refuses a changed schema, or one from an earlier version, which is not upgraded. It does not detect rewritten rows. The files are created with mode 0600 on POSIX. On Windows they inherit the directory's permissions.
+- *Clock.* Expiry uses the system clock, so setting it back extends an approval.
+
+**Consequences.**
+
+- The single-record guarantee covers one back-office SQLite file on one machine, written only through this code. It is not exactly-once delivery to an outside system: a real one would have to enforce the key and the attempt itself, or a stalled writer could duplicate there. Deleting the file or restoring an older copy loses its records and revocations.
+- The 60-second wait is not what prevents duplicates. It only avoids revoking a writer that is merely slow. A slower one is refused and needs an operator's replay.
+- A writer that stalled before claiming the key can continue at the moment a replay starts and take the claim first. It still cannot write, but the replay then stops at `claim_already_held` with `write_status_unknown` and has to be reconciled and replayed again.
+- The kill switch stops new calls, reads included. It does not interrupt a write that was already admitted.
+- Budget caps are lifetime totals of simulated cost, not a daily allowance. Circuit breaker state is per process and is lost on restart.
+- Credentials and PII are removed from free text by pattern before it is hashed or stored. A name, or a secret in an unknown shape, is not recognised.
+- `control-center prove-controls` runs 14 probes, one clean run and 13 attacks or failures, and exits 0 only if every control holds. It proves those cases, not the absence of others.
+
+## ADR-014 — The Control Center API adds no authority, and its reads change nothing
+
+**Status:** accepted (Slice C2a)
+
+**Context.** A browser UI needs the approvals, executions, limits and audit log of ADR-013, and an operator must be able to act on them. The API must not become a second way around the rules, and it must not report controls as proven when the proof is about something else.
+
+**Decision: the API is a thin layer over the engine.** `control_center_api` serves 14 endpoints under `/api/v1` on `127.0.0.1:8001`. Every decision is still made by `ControlCenter`; a handler only translates JSON. The browser checks of ADR-012 apply here too: the `Host` check, the origin check, JSON only and the 4096-byte limit. The allowed frontends are ports 5174 and 4174 on loopback. Two things differ from ADR-012:
+
+- A `POST` marked `Sec-Fetch-Site: cross-site` is refused even without an `Origin` header.
+- The body limit also covers `OPTIONS`. The CORS middleware answers a preflight itself, so the limit runs before it, after the `Host` check. That `413` therefore has no CORS headers. Browsers send no body with a preflight, so this affects other clients only.
+
+**Decision: credentials are synthetic and travel with each action.** Approve, deny, replay, reconcile, kill switches and budgets need one `X-Operator-Id` and one `X-Operator-Credential` header. There is no login, session or cookie, so a browser attaches nothing by itself. The server keeps only the salted hashes of ADR-013. It prints the credentials once, to stderr, when it creates a state directory, and the UI is expected to hold them in memory only. Uvicorn's access log is off, because it records whole URLs and a credential put in one by mistake would stay there. Reads, `POST /requests/submit` and `POST /approvals/{id}/execute` need no credential: they stand for the trusted agent host of ADR-013.
+
+**Decision: setup enrolls everyone or nobody.** All default operators are enrolled in one transaction, and the credentials are printed and flushed inside it, before the commit. If printing fails or the process stops there, nobody is enrolled and the same directory can be used again. If the commit itself fails after printing, the printed credentials do not work and the next start prints new ones. A directory that has only some of the default operators, which this version cannot create, is refused with a message that names the missing ones. Demo records are added after enrollment, so stopping during that step can leave fewer demo records, with working credentials.
+
+**Decision: a `GET` is a projection.** Each read of the control store runs in one transaction with `PRAGMA query_only` on, so its counts and lists agree with each other and SQLite refuses a write. The engine stores an expiry only when it next handles a request. A read therefore works out whether an approval has expired, and does not store it. The deciding rules, the decision's reason and the times that are not columns come from the audit entries written in the same transactions. The count of back-office records comes from another file and can be a moment apart.
+
+**Decision: a proof counts only for the running policy.** `GET /control-proof` serves the file that `control-center prove-controls` wrote. It answers `503 proof_invalid` unless the file has the exact expected shape, its `policy_version` and `policy_fingerprint` are those of the gateway in use, it holds each of the 14 probes once with exactly the checks that probe makes, and its summaries agree with their checks. The expected check names are a table in `control_center_api/expected_checks.py`, and a test compares it with what the probes really check. `proof_available` in `GET /health` uses the same test. A proof that reports a failed check is valid and is shown as failed. If a failure makes a probe stop early or make other checks, the set differs, so that proof is invalid and is not shown. The file is not signed, and its `git_sha` is not compared with the running code: a code change that leaves the rules alone does not invalidate it, so CI generates it again on every run.
+
+**Threat model of the proof file.** The server trusts the local filesystem of the single user who runs it, including every directory above the proof directory. The directory that holds the proof directory is resolved at startup, so links above it are followed. It is kept as a path, not as an open directory handle, so replacing one of those directories while the server runs redirects it, on POSIX as well. That is outside this demo's threat model. The proof directory and the file may not be links or junctions, even to a place inside that root; the answer is `503 proof_unavailable`.
+
+- *POSIX.* The directory is opened with `O_NOFOLLOW`, and the file relative to it with `O_NOFOLLOW`, so a link made after the check is refused too. Development was on Windows, where this branch cannot run.
+- *Windows.* Python has no equivalent, so the check and the open are two steps. A process that can write to the artifacts directory could put a link there in between, and the API would read its target. That risk is accepted under the trust stated above.
+
+Validation limits what is accepted, not where it came from. A file must match the proof's shape, the running policy and the exact probe and check names, which leaves no field for free text. But any file that does match is served, whichever file was opened, and the proof is unsigned: whoever can write to the artifacts directory can write a false one. Its integrity is that of the local filesystem.
+
+**Consequences.** The credentials separate duties in a demo. They do not protect against other programs on the machine: those can read every `GET`, submit as an agent and, as the same user, change the files. There is no rate limit on wrong credentials, and no TLS, so `--host` with another address would send credentials in clear text. The server is one process, and its store handles one transaction at a time.

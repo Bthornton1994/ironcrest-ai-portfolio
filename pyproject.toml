@@ -9,6 +9,8 @@ dependencies = ["fastapi>=0.165,<1", "pydantic>=2.7,<3", "uvicorn>=0.30,<1"]
 [project.scripts]
 eval-lab = "eval_lab.cli:main"
 eval-lab-api = "eval_lab_api.server:main"
+control-center = "control_center.cli:main"
+control-center-api = "control_center_api.server:main"
 
 [dependency-groups]
 dev = ["httpx>=0.27,<1", "pytest>=8"]
@@ -26,6 +28,8 @@ packages = [
   "packages/trace_ledger",
   "apps/eval_lab",
   "apps/eval_lab_api",
+  "apps/control_center",
+  "apps/control_center_api",
 ]
 
 [tool.pytest.ini_options]
