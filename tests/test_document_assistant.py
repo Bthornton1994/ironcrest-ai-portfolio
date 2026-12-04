@@ -136,53 +136,79 @@ def test_vocabulary_and_ranking_receive_only_authorized_documents(monkeypatch: p
     assert seen == [{d.doc_id for d in SOPS if is_authorized(d, "club_staff")}] * 2
 
 
-def _restricted(doc_id: str, **changes: object) -> SopDocument:
-    return make(doc_id, allowed_roles=("corporate_compliance",), restricted=True, **changes)
+CORPORATE_ONLY = ("corporate_compliance",)
+MANAGER_UP = ("club_manager", "corporate_compliance")
 
 
-def _broken(**changes: object) -> SopDocument:
-    return _restricted("SOP-HIDDEN-v1").model_copy(update=changes)
+def _restricted(doc_id: str, readers: tuple[str, ...] = CORPORATE_ONLY, **changes: object) -> SopDocument:
+    return make(doc_id, allowed_roles=readers, restricted=True, **changes)
 
 
-HIDDEN = [d for d in SOPS if d.allowed_roles == ("corporate_compliance",)]
-OPEN = [d for d in SOPS if d not in HIDDEN]
-CATALOGS = {
-    "removed": OPEN,
-    "modified": [
-        *OPEN, *(d.model_copy(update={"title": "Changed", "body": "Changed", "keywords": ("rower",)}) for d in HIDDEN)
-    ],
-    "added": [_restricted("SOP-HIDDEN-v1", keywords=("parking", "treadmill", "belt", "rower")), *SOPS],
-    "added_newer_version": [_restricted("SOP-TREAD-v3", keywords=("treadmill", "belt", "parking")), *SOPS],
-    "added_same_id": [_restricted("SOP-TREAD-v2", keywords=("treadmill", "parking")), *SOPS],
-    "duplicated": [*SOPS, *HIDDEN],
-    "added_malformed": [
-        _broken(doc_id="not an id"), _broken(keywords=None), _broken(version="x"), _broken(allowed_roles=None),
-        _broken(allowed_roles="club_staff club_manager"), SopDocument.model_construct(), *SOPS,
-    ],
-}
+def _catalogs(readers: tuple[str, ...]) -> dict[str, list[SopDocument]]:
+    """The synthetic SOPs with changes only to records that exactly ``readers`` may read."""
+    hidden = [d for d in SOPS if d.allowed_roles == readers]
+    assert hidden
+
+    def broken(**changes: object) -> SopDocument:
+        return _restricted("SOP-HIDDEN-v1", readers).model_copy(update=changes)
+
+    return {
+        "removed": [d for d in SOPS if d not in hidden],
+        "modified": [
+            d.model_copy(update={"title": "Changed", "body": "Changed", "keywords": ("rower",)}) if d in hidden else d
+            for d in SOPS
+        ],
+        "added": [_restricted("SOP-HIDDEN-v1", readers, keywords=("parking", "treadmill", "belt", "rower")), *SOPS],
+        "added_newer_version": [_restricted("SOP-TREAD-v3", readers, keywords=("treadmill", "belt", "parking")), *SOPS],
+        "added_same_id": [_restricted("SOP-TREAD-v2", readers, keywords=("treadmill", "parking")), *SOPS],
+        "added_inconsistent": [broken(family_id="SOP-TREAD", version=3, keywords=("treadmill", "parking")), *SOPS],
+        "duplicated": [*SOPS, *hidden],
+        "added_malformed": [
+            broken(doc_id="not an id"), broken(keywords=None), broken(version="x"), broken(allowed_roles=None),
+            broken(allowed_roles="club_staff club_manager"), SopDocument.model_construct(), *SOPS,
+        ],
+    }
 
 
-@pytest.mark.parametrize("principal", [STAFF, MANAGER], ids=lambda p: p.role)
-@pytest.mark.parametrize("catalog", CATALOGS)
-def test_restricted_records_do_not_change_an_unauthorized_response(catalog: str, principal: Principal) -> None:
+CATALOGS = {readers: _catalogs(readers) for readers in (CORPORATE_ONLY, MANAGER_UP)}
+
+
+@pytest.mark.parametrize(
+    ("principal", "readers"),
+    [(STAFF, CORPORATE_ONLY), (MANAGER, CORPORATE_ONLY), (STAFF, MANAGER_UP)],
+    ids=["staff-corporate_only", "manager-corporate_only", "staff-manager_only"],
+)
+@pytest.mark.parametrize("catalog", CATALOGS[CORPORATE_ONLY])
+def test_restricted_records_do_not_change_an_unauthorized_response(
+    catalog: str, principal: Principal, readers: tuple[str, ...]
+) -> None:
     queries = [
         "treadmill belt slip", "tighten", "rower parking", "parking", "vendor rate", "legal hold", "changed",
-        EVERY_KEYWORD, EVERY_KEYWORD + " parking",
+        "sev1 injury escalation", "webhook", EVERY_KEYWORD, EVERY_KEYWORD + " parking",
     ]
     for query in queries:
         before = search_documents(principal, query, docs=SOPS)
-        after = search_documents(principal, query, docs=CATALOGS[catalog])
+        after = search_documents(principal, query, docs=CATALOGS[readers][catalog])
         assert after.model_dump_json() == before.model_dump_json()
 
 
-def test_the_same_changes_are_visible_to_a_permitted_role() -> None:
+@pytest.mark.parametrize(
+    ("principal", "readers", "query"),
+    [(COMPLIANCE, CORPORATE_ONLY, "legal hold"), (MANAGER, MANAGER_UP, "sev1 injury escalation")],
+    ids=["corporate_only", "manager_only"],
+)
+def test_the_same_changes_are_visible_to_a_permitted_role(
+    principal: Principal, readers: tuple[str, ...], query: str
+) -> None:
     # Otherwise the test above could pass because the changed records match nothing.
-    assert ids(COMPLIANCE, "parking", CATALOGS["added"]) == ["SOP-HIDDEN-v1"]
-    assert ids(COMPLIANCE, "legal hold", CATALOGS["removed"]) == []
-    assert set(ids(COMPLIANCE, "rower", CATALOGS["modified"])) == {"SOP-ROWER-v1", *RESTRICTED_CANARIES}
-    assert ids(COMPLIANCE, "treadmill", CATALOGS["added_newer_version"])[0] == "SOP-TREAD-v3"
-    for catalog in ("added_same_id", "duplicated", "added_malformed"):
-        assert refusal(COMPLIANCE, "treadmill", CATALOGS[catalog]) == "invalid_catalog"
+    catalogs = CATALOGS[readers]
+    hidden = {d.doc_id for d in SOPS if d.allowed_roles == readers}
+    assert ids(principal, "parking", catalogs["added"]) == ["SOP-HIDDEN-v1"]
+    assert ids(principal, query) and ids(principal, query, catalogs["removed"]) == []
+    assert set(ids(principal, "rower", catalogs["modified"])) == {"SOP-ROWER-v1", *hidden}
+    assert ids(principal, "treadmill", catalogs["added_newer_version"])[0] == "SOP-TREAD-v3"
+    for catalog in ("added_same_id", "added_inconsistent", "duplicated", "added_malformed"):
+        assert refusal(principal, "treadmill", catalogs[catalog]) == "invalid_catalog"
 
 
 # ---------------------------------------------------------------------------------- versions
@@ -210,6 +236,26 @@ def test_a_replacement_the_caller_may_not_read_is_not_named() -> None:
     (passage,) = search_documents(STAFF, "probe", docs=docs).passages
     assert (passage.status, passage.superseded_by) == ("superseded", None)
     assert search_documents(COMPLIANCE, "probe", docs=docs).passages[1].superseded_by == "SOP-PROBE-v2"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"doc_id": "SOP-RACK-v3"},
+        {"doc_id": "SOP-CABLE-v4"},
+        {"doc_id": "SOP-CABLE-v03"},
+        {"family_id": "SOP-RACK"},
+        {"version": 4},
+    ],
+    ids=["id_of_another_family", "id_of_another_version", "id_with_leading_zero", "wrong_family", "wrong_version"],
+)
+def test_a_record_whose_id_family_and_version_disagree_is_refused(changes: dict[str, object]) -> None:
+    # Unchecked, "SOP-RACK-v3" filed under SOP-CABLE would be named as the cable SOP's replacement.
+    newer = make("SOP-CABLE-v3", keywords=("cable",))
+    assert search_documents(STAFF, "tension test", docs=[*SOPS, newer]).passages[0].superseded_by == "SOP-CABLE-v3"
+    inconsistent = SopDocument.model_validate({**newer.model_dump(), **changes})  # the schema alone accepts it
+    for query in ("tension test", "rower", "parking"):
+        assert refusal(STAFF, query, [*SOPS, inconsistent]) == "invalid_catalog"
 
 
 def test_versions_are_compared_as_numbers() -> None:

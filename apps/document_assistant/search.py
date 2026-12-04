@@ -78,6 +78,10 @@ def _readable_docs(docs: Iterable[SopDocument], role: Role) -> list[SopDocument]
         readable = [SopDocument.model_validate(dict(d.__dict__)) for d in filter_authorized_docs(with_acl, role)]
     except ValidationError:
         raise SearchRefused("invalid_catalog") from None
+    # The schema checks each field alone. Replacements are inferred from family and version, so a
+    # record whose ID says otherwise could be named as the successor of an unrelated procedure.
+    if any(d.doc_id != f"{d.family_id}-v{d.version}" for d in readable):
+        raise SearchRefused("invalid_catalog")
     if len({d.doc_id for d in readable}) != len(readable):
         raise SearchRefused("invalid_catalog")
     return readable
