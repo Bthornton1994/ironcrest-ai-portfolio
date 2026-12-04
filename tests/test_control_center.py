@@ -940,3 +940,72 @@ def test_a_forbidden_request_is_audited_with_the_fingerprint_of_the_rules_that_d
     (entry,) = [e for e in t.center.store.audit_entries() if e.event == "policy_decision"]
     assert entry.detail["policy_fingerprint"] == t.center.gateway.policy_fingerprint
     assert entry.detail["policy_fingerprint"] != PolicyGateway().policy_fingerprint
+
+
+# --------------------------------------------------------------------------- read-only views
+
+
+def test_a_snapshot_refuses_every_change_and_the_store_can_write_afterwards(t):
+    with pytest.raises(sqlite3.OperationalError, match="readonly"), t.center.store.snapshot() as tx:
+        tx.audit("x", "system", "ok", "x")
+    assert t.center.submit(work_order()).status == "pending_approval"
+
+
+def test_the_overview_counts_an_overdue_approval_as_expired_without_storing_it(t):
+    approval_id = str(t.center.submit(work_order()).approval_id)
+    assert t.center.store.overview()["approvals"] == {"pending": 1}
+    t.clock.advance(APPROVAL_TTL_MS - 1)
+    assert t.center.store.overview()["approvals"] == {"pending": 1}
+    t.clock.advance(1)
+    assert t.center.store.overview()["approvals"] == {"expired": 1}
+    assert t.center.store.approvals_page(10, 0, status="expired")[0] == 1
+    assert t.center.store.approval(approval_id)["status"] == "pending"
+
+
+def test_the_overview_has_no_credential_material(t):
+    (first, *_) = t.center.store.overview()["operators"]
+    assert set(first) == {"operator_id", "role", "club_id"}
+
+
+def test_an_approval_page_takes_the_decision_from_the_attempt_that_was_allowed(t):
+    approval_id = str(t.center.submit(work_order()).approval_id)
+    assert code_of(lambda: t.center.approve(GM_WEST, t.credentials[GM_WEST], approval_id, "Mine")) == (
+        "operator_not_authorized"
+    )
+    t.clock.advance(5)
+    t.center.approve(GM, t.credentials[GM], approval_id, "Needed today")
+    total, (row,) = t.center.store.approvals_page(10, 0)
+    assert (total, row["status"], row["decided_by"], row["decision_reason"]) == (1, "approved", GM, "Needed today")
+    assert row["decided_at_ms"] == row["created_at_ms"] + 5
+    assert row["rule_ids"] == ["approve-urgent-work-order"]
+
+
+def test_execution_and_audit_pages_are_filtered_and_newest_first(t):
+    for n in range(3):
+        t.center.submit(work_order(f"wo-page-{n:04d}", priority="P3"))
+        t.clock.advance(1)
+    total, rows = t.center.store.executions_page(2, 0)
+    assert total == 3 and len(rows) == 2 and rows[0]["updated_at_ms"] > rows[1]["updated_at_ms"]
+    assert t.center.store.executions_page(2, 2)[1][0]["updated_at_ms"] < rows[1]["updated_at_ms"]
+    assert t.center.store.executions_page(2, 0, status="unknown") == (0, [])
+    total, rows = t.center.store.audit_page(200, 0, event="execution_admitted")
+    assert total == 3 and [r["seq"] for r in rows] == sorted((r["seq"] for r in rows), reverse=True)
+
+
+def test_operators_are_enrolled_together_or_not_at_all(tmp_path):
+    center = ControlCenter(tmp_path / "new")
+    try:
+        seen = []
+
+        def fail(issued):
+            seen.append(issued)
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            center.enroll_operators(iterations=FAST, show=fail)
+        assert len(seen[0]) == 3 and center.store.overview()["operators"] == []
+        shown = []
+        assert center.enroll_operators(iterations=FAST, show=shown.append) == shown[0]
+        assert len(center.store.overview()["operators"]) == 3
+    finally:
+        center.close()
