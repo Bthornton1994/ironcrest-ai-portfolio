@@ -8,12 +8,12 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from control_center.proofs import PROBES
 from control_center_api.errors import ApiError
+from control_center_api.expected_checks import EXPECTED_CHECKS
 from control_center_api.models import ControlProof
 from policy_guard import PolicyGateway
 
-EXPECTED_PROBES = frozenset(probe.__name__ for probe in PROBES)
+_COMPLETE = sorted((probe, sorted(checks)) for probe, checks in EXPECTED_CHECKS.items())
 
 
 class ProofFile:
@@ -63,11 +63,12 @@ class ProofFile:
             return file.read()
 
     def _is_current(self, proof: ControlProof) -> bool:
-        """Whether it is about the active policy and has every probe, each once."""
+        """Whether it is about the active policy and has every probe and every check, each once, and no others."""
+        made = sorted((probe.probe, sorted(check.check for check in probe.checks)) for probe in proof.probes)
         return (
             proof.policy_version == self.gateway.policy_version
             and proof.policy_fingerprint == self.gateway.policy_fingerprint
-            and sorted(probe.probe for probe in proof.probes) == sorted(EXPECTED_PROBES)
+            and made == _COMPLETE
         )
 
 

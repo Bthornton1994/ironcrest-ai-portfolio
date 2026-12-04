@@ -9,11 +9,13 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
@@ -27,6 +29,7 @@ from control_center_api import proof as proof_module
 from control_center_api import server
 from control_center_api.app import create_app
 from control_center_api.demo import seed_demo
+from control_center_api.expected_checks import EXPECTED_CHECKS
 from control_center_api.guards import ALLOWED_ORIGINS, MAX_BODY_BYTES
 from eval_lab.runner import REPO_ROOT
 from policy_guard import IRONCREST_RULES, POLICY_VERSION, PolicyRule, TransientError
@@ -718,7 +721,21 @@ def _assert_no_proof(client: TestClient, code: str) -> None:
 def test_the_proof_is_served_as_written(client: TestClient, real_proof: bytes) -> None:
     body = _get(client, "/control-proof")
     assert body == json.loads(real_proof)
-    assert body["proven"] is True and len(body["probes"]) == len(proof_module.EXPECTED_PROBES) == 14
+    assert body["proven"] is True and len(body["probes"]) == 14
+
+
+def test_the_expected_checks_are_those_the_probes_make(real_proof: bytes) -> None:
+    made = {row["probe"]: tuple(c["check"] for c in row["checks"]) for row in json.loads(real_proof)["probes"]}
+    assert made == EXPECTED_CHECKS
+    assert list(made) == [probe.__name__ for probe in proofs.PROBES]
+    assert all(len(set(checks)) == len(checks) for checks in made.values())
+
+
+def test_a_failed_check_is_served_as_failed(client: TestClient, proof_path: Path) -> None:
+    proof = json.loads(proof_path.read_bytes())
+    proof["probes"][3]["checks"][0]["ok"] = proof["probes"][3]["proven"] = proof["proven"] = False
+    proof_path.write_text(json.dumps(proof))
+    assert _get(client, "/control-proof") == proof
 
 
 def _drop(proof: dict[str, Any]) -> None:
@@ -737,6 +754,27 @@ def _add(proof: dict[str, Any]) -> None:
     proof["probes"].append({**proof["probes"][0], "probe": "extra"})
 
 
+def _drop_check(proof: dict[str, Any]) -> None:
+    proof["probes"][3]["checks"].pop()
+
+
+def _rename_check(proof: dict[str, Any]) -> None:
+    proof["probes"][3]["checks"][0]["check"] = "any other text"
+
+
+def _repeat_check(proof: dict[str, Any]) -> None:
+    proof["probes"][3]["checks"].append(proof["probes"][3]["checks"][0])
+
+
+def _add_check(proof: dict[str, Any]) -> None:
+    proof["probes"][3]["checks"].append({"check": "any other text", "ok": True})
+
+
+def _swap_checks(proof: dict[str, Any]) -> None:
+    one, other = proof["probes"][3:5]
+    one["checks"], other["checks"] = other["checks"], one["checks"]
+
+
 @pytest.mark.parametrize(
     "damage",
     [
@@ -744,6 +782,11 @@ def _add(proof: dict[str, Any]) -> None:
         _rename,
         _repeat,
         _add,
+        _drop_check,
+        _rename_check,
+        _repeat_check,
+        _add_check,
+        _swap_checks,
         lambda p: p.update(probes=[]),
         lambda p: p.update(policy_version="ironcrest-policy-v0"),
         lambda p: p.update(policy_fingerprint="0" * 64),
@@ -873,12 +916,12 @@ def test_a_new_state_is_seeded_once_and_its_credentials_work(
     shown = _shown(captured.err)
     assert "icop_" not in captured.out
     assert set(shown) == {o.operator_id for o in DEFAULT_OPERATORS} == _enrolled(state)
-    assert (served[0][1]["host"], served[0][1]["port"]) == ("127.0.0.1", 8001)
+    assert served[0][1] == {"host": "127.0.0.1", "port": 8001, "access_log": False}
 
     server.main(["--state-dir", str(state), "--host", "lab.internal", "--port", "9000"])
     again = capsys.readouterr()
     assert "icop_" not in again.err + again.out
-    assert (served[1][1]["host"], served[1][1]["port"]) == ("lab.internal", 9000)
+    assert served[1][1] == {"host": "lab.internal", "port": 9000, "access_log": False}
 
     center = ControlCenter(state)
     try:
@@ -886,6 +929,33 @@ def test_a_new_state_is_seeded_once_and_its_credentials_work(
         center.set_kill_switch(COMPLIANCE, shown[COMPLIANCE], "global", engaged=True, reason="It works")
     finally:
         center.close()
+
+
+def test_the_running_server_does_not_log_urls(tmp_path: Path) -> None:
+    code = "import sys; from control_center_api.server import main; main(sys.argv[1:])"
+    args = ["--port", "0", "--no-seed-demo", "--state-dir", str(tmp_path / "state")]
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    watchdog = threading.Timer(60, process.kill)
+    watchdog.start()
+    try:
+        assert process.stdout is not None
+        log = ""
+        while "running on http://" not in log:
+            line = process.stdout.readline()
+            assert line, log
+            log += line
+        base = log.rpartition("running on ")[2].split()[0]
+        with httpx.Client(base_url=base, trust_env=False) as http:
+            assert http.get(f"{API}/health?credential=icop_in_query").status_code == 200
+            assert http.get(f"{API}/icop_in_path").status_code == 404
+            assert http.get(f"{API}/health?x=icop_refused", headers={"Host": "evil.example"}).status_code == 400
+    finally:
+        process.kill()
+        log += process.communicate()[0]
+        watchdog.cancel()
+    assert not [name for name in ("icop_in_query", "icop_in_path", "icop_refused", "/health") if name in log]
 
 
 def test_defaults_are_inside_the_ignored_artifacts_directory() -> None:

@@ -73,6 +73,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.exit(1, f"control-center-api: cannot open {args.state_dir}: {exc}\n")
     try:
         prepare(center, args.seed_demo)
-        uvicorn.run(create_app(center, args.proof_path, args.host), host=args.host, port=args.port)
+        app = create_app(center, args.proof_path, args.host)
+        # The access log would keep whole URLs, with any credential put in one by mistake.
+        uvicorn.run(app, host=args.host, port=args.port, access_log=False)
     finally:
         center.close()
