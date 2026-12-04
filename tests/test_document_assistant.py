@@ -661,10 +661,20 @@ STAFF_ARGS = ["--role", "club_staff", "--club", "harbor"]
     [
         (
             "tension test on a frayed cable",
-            ["SUPPORTED: ", "Matched keywords: cable, frayed, tension, test. All other words were ignored.",
-             "Keywords of a superseded version only: tension, test.",
+            ["SUPPORTED: the versions of SOP-CABLE together cover every matched keyword, but the cited version, "
+             "SOP-CABLE-v2, does not.\nKeywords of a superseded version only: tension, test. "
+             "The quote may not address them. Check that the quote answers the question.\n",
+             "Matched keywords: cable, frayed, tension, test. All other words were ignored.",
              "[ACTIVE] Frayed cable handling (2026)\nSOP-CABLE-v2, version 2\nRemove the station from use"],
-            ["Not verbatim"],
+            ["Not verbatim", "every matched keyword is a keyword of the cited version"],
+        ),
+        (  # The same SOP, without the words that only its superseded version has.
+            "what about a frayed cable",
+            ["SUPPORTED: every matched keyword is a keyword of the cited version, SOP-CABLE-v2. "
+             "Check that the quote answers the question.\n",
+             "Matched keywords: cable, frayed. All other words were ignored.",
+             "[ACTIVE] Frayed cable handling (2026)\nSOP-CABLE-v2, version 2\nRemove the station from use"],
+            ["superseded", "may not address", "together"],
         ),
         ("sauna heater", ["SUPPORTED: ", "(Not verbatim. Changes to the source title or text: "], ["superseded"]),
         ("vendor rate", ["INSUFFICIENT: no word"], ["Matched keywords", "SOP-"]),

@@ -63,16 +63,26 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _support(quote: Passage, only_in_superseded: tuple[str, ...]) -> str:
+    """Coverage is counted over all readable versions of an SOP, but only the active one is quoted."""
+    if not only_in_superseded:
+        return f"every matched keyword is a keyword of the cited version, {quote.doc_id}."
+    return (
+        f"the versions of {quote.family_id} together cover every matched keyword, but the cited version, "
+        f"{quote.doc_id}, does not.\nKeywords of a superseded version only: {', '.join(only_in_superseded)}. "
+        "The quote may not address them."
+    )
+
+
 def _print_answer(answer: Answer) -> None:
     print(BANNER)
-    if answer.reason is None:
-        print("\nSUPPORTED: one SOP covers every matched keyword. Check that the quote answers the question.")
-    else:
+    if answer.quote is not None:
+        support = _support(answer.quote, answer.terms_only_in_superseded)
+        print(f"\nSUPPORTED: {support} Check that the quote answers the question.")
+    elif answer.reason is not None:
         print(f"\n{answer.outcome.upper()}: {REASONS[answer.reason]}")
     if answer.recognized_terms:
         print(f"Matched keywords: {', '.join(answer.recognized_terms)}. All other words were ignored.")
-    if answer.terms_only_in_superseded:
-        print(f"Keywords of a superseded version only: {', '.join(answer.terms_only_in_superseded)}.")
     if answer.quote is not None:
         _print_passage(answer.quote)
     for c in answer.candidates:
