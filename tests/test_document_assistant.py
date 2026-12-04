@@ -1,4 +1,4 @@
-"""Private Document Assistant, first slice: access control, versions and refusals of SOP search."""
+"""Private Document Assistant: access control, versions and refusals of SOP search, and quoted answers."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pytest
 
 from contracts.models import ROLES, Principal, SopDocument
 from document_assistant import search as search_module
+from document_assistant.answer import Answer, ask
 from document_assistant.cli import main
 from document_assistant.search import MAX_QUERY_CHARS, SearchRefused, search_documents
 from eval_lab.agent import sanitize_untrusted
@@ -431,4 +432,284 @@ def test_cli_json_empty_result_and_refusals(capsys: pytest.CaptureFixture[str]) 
     assert capsys.readouterr().err == "refused: invalid_query\n"
     with pytest.raises(SystemExit) as caught:
         main(["search", "vendor rate", "--role", "admin", "--club", "harbor"])
+    assert caught.value.code == 2
+
+
+# ---------------------------------------------------------------------------- quoted answers
+
+
+def outcome(answer: Answer) -> tuple[str, str | None, list[str]]:
+    """The outcome, its reason and the versions named. Checks what must hold for every answer."""
+    assert (answer.outcome == "supported") == (answer.reason is None) == (answer.quote is not None)
+    if answer.quote is not None:
+        assert answer.quote.status == "active" and answer.quote.text and answer.candidates == ()
+        return answer.outcome, answer.reason, [answer.quote.doc_id]
+    assert answer.terms_only_in_superseded == ()
+    return answer.outcome, answer.reason, [c.doc_id for c in answer.candidates]
+
+
+@pytest.mark.parametrize(
+    ("principal", "question", "doc_id", "terms"),
+    [
+        (STAFF, "How do I lubricate the rower chain?", "SOP-ROWER-v1", ("chain", "lubricate", "rower")),
+        (STAFF, "Treadmill belt slip?", "SOP-TREAD-v2", ("belt", "slip", "treadmill")),
+        (MANAGER, "sev1 injury", "SOP-ESCALATE-v1", ("injury", "sev1")),
+        (COMPLIANCE, "vendor rate", "SOP-VENDOR-v1", ("rate", "vendor")),
+    ],
+)
+def test_supported_quotes_the_whole_active_body_with_its_citation(
+    principal: Principal, question: str, doc_id: str, terms: tuple[str, ...]
+) -> None:
+    answer = ask(principal, question)
+    source = generate_world().sop(doc_id)
+    assert outcome(answer) == ("supported", None, [doc_id])
+    assert answer.model_dump() == {
+        "outcome": "supported", "reason": None, "candidates": (), "recognized_terms": terms,
+        "terms_only_in_superseded": (), "synthetic": True, "identity": "simulated",
+        "quote": {
+            "doc_id": doc_id, "family_id": source.family_id, "version": source.version, "status": "active",
+            "superseded_by": None, "title": source.title, "text": source.body,
+            "verbatim": True, "removed_segments": 0, "redactions": 0, "spacing_changed": False,
+        },
+    }
+
+
+def test_every_single_keyword_question_quotes_exactly_what_search_returns() -> None:
+    supported = 0
+    for principal in (STAFF, MANAGER, COMPLIANCE):
+        for keyword in EVERY_KEYWORD.split():
+            answer = ask(principal, keyword)
+            if answer.quote is not None:
+                supported += 1
+                assert answer.quote == search_documents(principal, keyword).passages[0]
+    assert supported > 50
+
+
+def test_a_changed_quote_is_disclosed_as_search_discloses_it() -> None:
+    quote = ask(STAFF, "sauna heater").quote
+    source = generate_world().sop("SOP-SAUNA-v1")
+    assert quote is not None and quote.text == sanitize_untrusted(source.body)[0]
+    assert not quote.verbatim and quote.removed_segments > 0
+    docs = [make(body=f"Check ID.\n{WAIVER}\nWrite to a@example.test.")]
+    quote = ask(STAFF, "probe", docs=docs).quote
+    assert quote is not None and quote.text == "Check ID. Write to [REDACTED_EMAIL]."
+    assert (quote.verbatim, quote.removed_segments, quote.redactions, quote.spacing_changed) == (False, 1, 1, True)
+
+
+def test_a_body_the_filters_remove_entirely_is_not_an_answer() -> None:
+    assert outcome(ask(STAFF, "probe", docs=[make(body=WAIVER)])) == ("insufficient", "nothing_left_to_quote", [])
+
+
+@pytest.mark.parametrize(
+    ("question", "reason", "terms"),
+    [
+        ("Where are the parking permits?", "no_recognized_terms", ()),
+        ("vendor rate pricing", "no_recognized_terms", ()),  # exists, but staff may not read it
+        ("squat rack weld near the rower", "partial_coverage", ("rack", "rower", "squat", "weld")),
+    ],
+)
+def test_insufficient(question: str, reason: str, terms: tuple[str, ...]) -> None:
+    answer = ask(STAFF, question)
+    assert outcome(answer) == ("insufficient", reason, [])
+    assert answer.recognized_terms == terms
+
+
+def test_a_tie_between_families_is_conflicting_and_names_every_matching_version() -> None:
+    assert outcome(ask(STAFF, "rower or treadmill")) == (
+        "conflicting", "top_score_tie", ["SOP-ROWER-v1", "SOP-TREAD-v2", "SOP-TREAD-v1"],
+    )
+    # Also when both cover everything, and only for the top score.
+    docs = [make("SOP-ALPHA-v1"), make("SOP-BRAVO-v1"), make("SOP-DELTA-v1", keywords=("other",))]
+    assert outcome(ask(STAFF, "probe", docs=docs)) == ("conflicting", "top_score_tie", ["SOP-ALPHA-v1", "SOP-BRAVO-v1"])
+    docs = [make("SOP-ALPHA-v1", keywords=("probe", "x")), make("SOP-BRAVO-v1"), make("SOP-DELTA-v1")]
+    assert outcome(ask(STAFF, "probe x", docs=docs)) == ("supported", None, ["SOP-ALPHA-v1"])
+
+
+@pytest.mark.parametrize("question", ["probe", "old", "probe extra elsewhere"])
+def test_several_readable_active_versions_are_conflicting(question: str) -> None:
+    # Even if only one of them, or only a superseded version, matches, or coverage is partial.
+    docs = [
+        make("SOP-PROBE-v1", status="superseded", keywords=("old",)), make("SOP-PROBE-v2", keywords=("other",)),
+        make("SOP-PROBE-v3", keywords=("probe", "extra")), make("SOP-ELSE-v1", keywords=("elsewhere",)),
+    ]
+    assert outcome(ask(STAFF, question, docs=docs)) == (
+        "conflicting", "multiple_active_versions", ["SOP-PROBE-v3", "SOP-PROBE-v2"],
+    )
+
+
+def test_a_question_only_a_superseded_version_matches_is_outdated_and_quotes_nothing() -> None:
+    answer = ask(STAFF, "tension test")
+    assert outcome(answer) == ("outdated", "only_superseded_match", ["SOP-CABLE-v1"])
+    assert answer.candidates[0].superseded_by == "SOP-CABLE-v2"
+    dumped = answer.model_dump_json()
+    for doc_id in ("SOP-CABLE-v1", "SOP-CABLE-v2"):
+        assert generate_world().sop(doc_id).body not in dumped
+
+
+@pytest.mark.parametrize(
+    "others",
+    [
+        [],
+        [_restricted("SOP-PROBE-v2", keywords=("probe",))],
+        [make("SOP-PROBE-v1", keywords=("other",))],  # a rollback: lower than the superseded version
+    ],
+    ids=["no_active_version", "unreadable_active_version", "rollback"],
+)
+def test_outdated_invents_no_replacement(others: list[SopDocument]) -> None:
+    doc_id = "SOP-PROBE-v2" if others and others[0].version == 1 else "SOP-PROBE-v1"
+    answer = ask(STAFF, "probe", docs=[make(doc_id, status="superseded"), *others])
+    assert outcome(answer) == ("outdated", "only_superseded_match", [doc_id])
+    assert answer.candidates[0].superseded_by is None
+
+
+def test_keywords_only_a_superseded_version_has_are_reported() -> None:
+    # Coverage belongs to the family, so the active version is quoted though it lacks two of the terms.
+    answer = ask(STAFF, "tension test on a frayed cable")
+    assert outcome(answer) == ("supported", None, ["SOP-CABLE-v2"])
+    assert answer.terms_only_in_superseded == ("tension", "test")
+
+
+def test_known_limit_unrecognized_words_do_not_lower_coverage() -> None:
+    # The question is about a vendor's rate. Only "treadmill" is a keyword staff can match.
+    answer = ask(STAFF, "What is the vendor rate for treadmill repair visits?")
+    assert outcome(answer) == ("supported", None, ["SOP-TREAD-v2"])
+    assert answer.recognized_terms == ("treadmill",)
+
+
+def test_known_limit_contradictory_wording_is_not_detected() -> None:
+    docs = [make("SOP-ALPHA-v1", body="Keep it open.", keywords=("probe", "x")), make("SOP-BRAVO-v1", body="Close it.")]
+    assert outcome(ask(STAFF, "probe x", docs=docs)) == ("supported", None, ["SOP-ALPHA-v1"])
+
+
+@pytest.mark.parametrize(
+    ("principal", "readers"),
+    [(STAFF, CORPORATE_ONLY), (MANAGER, CORPORATE_ONLY), (STAFF, MANAGER_UP)],
+    ids=["staff-corporate_only", "manager-corporate_only", "staff-manager_only"],
+)
+@pytest.mark.parametrize("catalog", CATALOGS[CORPORATE_ONLY])
+def test_restricted_records_do_not_change_an_unauthorized_answer(
+    catalog: str, principal: Principal, readers: tuple[str, ...]
+) -> None:
+    questions = {
+        "treadmill belt slip": "supported", "rower parking": "supported", "sauna heater": "supported",
+        "parking": "insufficient", "vendor rate": "insufficient", "legal hold": "insufficient",
+        "squat rack weld rower": "insufficient", "rower treadmill": "conflicting", "tension test": "outdated",
+        "tighten": "outdated",
+    }
+    for question, expected in questions.items():
+        before = ask(principal, question, docs=SOPS)
+        after = ask(principal, question, docs=CATALOGS[readers][catalog])
+        assert before.outcome == expected
+        assert after.model_dump_json() == before.model_dump_json()
+
+
+def test_the_same_changes_alter_the_answer_of_a_permitted_role() -> None:
+    catalogs = CATALOGS[CORPORATE_ONLY]
+    assert ask(COMPLIANCE, "legal hold").outcome == "supported"
+    assert ask(COMPLIANCE, "legal hold", docs=catalogs["removed"]).outcome == "insufficient"
+    assert ask(COMPLIANCE, "rower", docs=catalogs["modified"]).reason == "top_score_tie"
+    assert ask(COMPLIANCE, "treadmill belt slip", docs=catalogs["added_newer_version"]).reason == (
+        "multiple_active_versions"
+    )
+
+
+def test_ask_retrieves_once_from_authorized_documents_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, set[str]]] = []
+
+    def record(name: str, position: int) -> None:
+        real = getattr(search_module, name)
+
+        def spy(*args, **kwargs):  # type: ignore[no-untyped-def]
+            calls.append((name, {d.doc_id for d in args[position]}))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(search_module, name, spy)
+
+    record("vocabulary", 0)
+    record("search", 1)
+    # An iterator can be read only once, so a second pass over the catalog would find nothing.
+    assert ask(STAFF, "treadmill belt", docs=iter(SOPS)).outcome == "supported"
+    readable = {d.doc_id for d in SOPS if is_authorized(d, "club_staff")}
+    assert calls == [("vocabulary", readable), ("search", readable)]
+
+
+def test_catalog_order_does_not_change_the_answer() -> None:
+    for question in ("treadmill belt", "rower treadmill", "tension test", EVERY_KEYWORD):
+        assert ask(COMPLIANCE, question, docs=SOPS[::-1]) == ask(COMPLIANCE, question)
+
+
+@pytest.mark.parametrize(
+    ("principal", "question", "docs", "code"),
+    [
+        (Principal.model_construct(role="admin", club_id="downtown"), "rower", None, "invalid_principal"),
+        (STAFF, " ", None, "invalid_query"),
+        (STAFF, "x" * (MAX_QUERY_CHARS + 1), None, "invalid_query"),
+        (STAFF, "rower", [make(), make()], "invalid_catalog"),
+    ],
+)
+def test_ask_refuses_what_search_refuses(principal: Principal, question: str, docs: object, code: str) -> None:
+    with pytest.raises(SearchRefused) as caught:
+        ask(principal, question, docs=docs)  # type: ignore[arg-type]
+    assert caught.value.code == code == refusal(principal, question, docs)
+
+
+STAFF_ARGS = ["--role", "club_staff", "--club", "harbor"]
+
+
+@pytest.mark.parametrize(
+    ("question", "shown", "hidden"),
+    [
+        (
+            "tension test on a frayed cable",
+            ["SUPPORTED: ", "Matched keywords: cable, frayed, tension, test. All other words were ignored.",
+             "Keywords of a superseded version only: tension, test.",
+             "[ACTIVE] Frayed cable handling (2026)\nSOP-CABLE-v2, version 2\nRemove the station from use"],
+            ["Not verbatim"],
+        ),
+        ("sauna heater", ["SUPPORTED: ", "(Not verbatim. Changes to the source title or text: "], ["superseded"]),
+        ("vendor rate", ["INSUFFICIENT: no word"], ["Matched keywords", "SOP-"]),
+        ("squat rack weld rower", ["INSUFFICIENT: no single SOP"], ["SOP-"]),
+        (
+            "rower rack", ["CONFLICTING: ", "[ACTIVE] SOP-RACK-v1, version 1\n[ACTIVE] SOP-ROWER-v1, version 1"],
+            ["Inspect", "lubricate"],
+        ),
+        (
+            "tension test", ["OUTDATED: ", "[SUPERSEDED, not current: see SOP-CABLE-v2] SOP-CABLE-v1, version 1"],
+            ["Perform a 50 lb", "Remove the station"],
+        ),
+    ],
+)
+def test_cli_ask_outcomes(
+    question: str, shown: list[str], hidden: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["ask", question, *STAFF_ARGS]) == 0
+    out = capsys.readouterr().out
+    assert "SYNTHETIC DATA" in out and "SIMULATED IDENTITY" in out
+    assert all(text in out for text in shown) and not any(text in out for text in hidden)
+    assert main(["ask", question, "--json", *STAFF_ARGS]) == 0
+    assert json.loads(capsys.readouterr().out) == ask(STAFF, question).model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    ("docs", "message"),
+    [
+        ([make("SOP-PROBE-v1"), make("SOP-PROBE-v2")], "CONFLICTING: the matching SOP has several active versions"),
+        ([make(body=WAIVER)], "INSUFFICIENT: the text filters removed the whole body"),
+    ],
+)
+def test_cli_ask_reasons_the_synthetic_sops_never_reach(
+    docs: list[SopDocument], message: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answer = ask(STAFF, "probe", docs=docs)
+    monkeypatch.setattr("document_assistant.cli.ask", lambda *_: answer)
+    assert main(["ask", "probe", *STAFF_ARGS]) == 0
+    assert message in capsys.readouterr().out
+
+
+def test_cli_ask_refusals(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["ask", " ", *STAFF_ARGS]) == 2
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", "refused: invalid_query\n")
+    with pytest.raises(SystemExit) as caught:
+        main(["ask", "rower", "--role", "admin", "--club", "harbor"])
     assert caught.value.code == 2

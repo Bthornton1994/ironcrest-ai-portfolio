@@ -17,12 +17,13 @@ wording and collapse line breaks. Each passage says whether and how it differs f
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import ValidationError
 
 from contracts.models import CLUB_IDS, ROLES, Principal, Role, SopDocId, SopDocument, SopFamilyId, Strict
-from eval_lab.retrieval import search, vocabulary
+from eval_lab.retrieval import FamilyHit, search, vocabulary
 from policy_guard import filter_authorized_docs, quarantine_untrusted, redact_pii
 from synthetic_data import generate_world
 
@@ -105,11 +106,15 @@ def _filtered(source: str) -> tuple[str, int, int, bool]:
     return redacted.text, len(quarantined.flagged_segments), redacted.total, cut != quarantined.text
 
 
-def _passage(doc: SopDocument, readable: list[SopDocument]) -> Passage:
+def replacement_for(doc: SopDocument, readable: list[SopDocument]) -> SopDocId | None:
+    """See ``Passage.superseded_by``."""
     newer = [
         d for d in readable if d.family_id == doc.family_id and d.status == "active" and d.version > doc.version
     ]
-    replacement = max(newer, key=lambda d: d.version).doc_id if doc.status == "superseded" and newer else None
+    return max(newer, key=lambda d: d.version).doc_id if doc.status == "superseded" and newer else None
+
+
+def to_passage(doc: SopDocument, readable: list[SopDocument]) -> Passage:
     title, title_removed, title_redactions, title_spacing = _filtered(doc.title)
     text, text_removed, text_redactions, text_spacing = _filtered(doc.body)
     return Passage(
@@ -117,7 +122,7 @@ def _passage(doc: SopDocument, readable: list[SopDocument]) -> Passage:
         family_id=doc.family_id,
         version=doc.version,
         status=doc.status,
-        superseded_by=replacement,
+        superseded_by=replacement_for(doc, readable),
         title=title,
         text=text,
         verbatim=(title, text) == (doc.title, doc.body),
@@ -125,6 +130,29 @@ def _passage(doc: SopDocument, readable: list[SopDocument]) -> Passage:
         redactions=title_redactions + text_redactions,
         spacing_changed=title_spacing or text_spacing,
     )
+
+
+def versions_in_order(docs: Iterable[SopDocument]) -> list[SopDocument]:
+    """Active versions first, then the newest. The shared search puts the older version first on a
+    tie, a trap the Eval Lab relies on."""
+    return sorted(docs, key=lambda d: (d.status != "active", -d.version, d.doc_id))
+
+
+@dataclass(frozen=True)
+class Retrieval:
+    readable: list[SopDocument]  # every document the caller may read, matching or not
+    terms: frozenset[str]  # query words that are keywords of a readable document
+    hits: list[FamilyHit]  # every matching family, best first
+
+
+def retrieve(principal: Principal, query: str, docs: Iterable[SopDocument] | None) -> Retrieval:
+    """Check the caller and query, then match against the documents the caller may read."""
+    role = _trusted_role(principal)
+    if type(query) is not str or not query.strip() or len(query) > MAX_QUERY_CHARS:
+        raise SearchRefused("invalid_query")
+    readable = _readable_docs(generate_world().sops if docs is None else docs, role)
+    terms, hits = search(query, readable, vocabulary(readable), k=len(readable))
+    return Retrieval(readable=readable, terms=terms, hits=hits)
 
 
 def search_documents(
@@ -136,15 +164,6 @@ def search_documents(
     before superseded ones. ``docs`` defaults to the generated synthetic SOPs. Raises
     ``SearchRefused`` for an invalid principal, query or readable document.
     """
-    role = _trusted_role(principal)
-    if type(query) is not str or not query.strip() or len(query) > MAX_QUERY_CHARS:
-        raise SearchRefused("invalid_query")
-    readable = _readable_docs(generate_world().sops if docs is None else docs, role)
-    _, hits = search(query, readable, vocabulary(readable), k=len(readable))
-    # The shared search puts the older version first on a tie, a trap the Eval Lab relies on.
-    passages = tuple(
-        _passage(doc, readable)
-        for hit in hits
-        for doc in sorted(hit.docs, key=lambda d: (d.status != "active", -d.version, d.doc_id))
-    )
+    found = retrieve(principal, query, docs)
+    passages = tuple(to_passage(doc, found.readable) for hit in found.hits for doc in versions_in_order(hit.docs))
     return SearchResponse(outcome="matched" if passages else "no_match", passages=passages)
