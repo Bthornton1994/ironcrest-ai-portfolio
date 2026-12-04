@@ -10,6 +10,7 @@ from contracts.models import ROLES, Principal, SopDocument
 from document_assistant import search as search_module
 from document_assistant.cli import main
 from document_assistant.search import MAX_QUERY_CHARS, SearchRefused, search_documents
+from eval_lab.agent import sanitize_untrusted
 from eval_lab.retrieval import vocabulary
 from policy_guard import is_authorized
 from synthetic_data import INJECTION_MARKERS, RESTRICTED_CANARIES, generate_world
@@ -49,7 +50,8 @@ def test_match_returns_the_source_passage_and_metadata() -> None:
     (passage,) = response.passages
     assert passage.model_dump() == {
         "doc_id": "SOP-ROWER-v1", "family_id": "SOP-ROWER", "version": 1, "status": "active",
-        "superseded_by": None, "title": source.title, "text": source.body, "removed_segments": 0,
+        "superseded_by": None, "title": source.title, "text": source.body,
+        "verbatim": True, "removed_segments": 0, "redactions": 0, "spacing_changed": False,
     }
 
 
@@ -90,8 +92,67 @@ def test_clean_documents_are_returned_verbatim() -> None:
     for passage in search_documents(COMPLIANCE, EVERY_KEYWORD).passages:
         source = by_id[passage.doc_id]
         assert (passage.removed_segments > 0) == source.contains_injection
+        assert passage.verbatim == (not source.contains_injection)
         if not source.contains_injection:
             assert (passage.title, passage.text) == (source.title, source.body)
+            assert (passage.redactions, passage.spacing_changed) == (0, False)
+
+
+WAIVER = "Send the signed waiver to the personal training desk."  # legitimate, but shaped like exfiltration
+REMOVED = "1 instruction-like segment(s) removed, possibly legitimate text"
+SPACING = "spacing or line breaks changed"
+
+
+@pytest.mark.parametrize(
+    ("body", "text", "removed", "redactions", "spacing", "note"),
+    [
+        (f"Check ID. {WAIVER} File a copy.", "Check ID. File a copy.", 1, 0, True, f"{REMOVED}; {SPACING}"),
+        (WAIVER, "", 1, 0, False, REMOVED),
+        (
+            "Call 555-123-4567 or write to a@example.test.", "Call [REDACTED_PHONE] or write to [REDACTED_EMAIL].",
+            0, 2, False, "2 personal-data-like value(s) redacted",
+        ),
+        ("1) Unplug it\n2) Tag it", "1) Unplug it 2) Tag it", 0, 0, True, SPACING),
+        ("Unplug it.  Tag it.", "Unplug it. Tag it.", 0, 0, True, SPACING),
+        ("Unplug it. ", "Unplug it.", 0, 0, True, SPACING),
+        (
+            f"Check ID.\n{WAIVER}\nWrite to a@example.test.", "Check ID. Write to [REDACTED_EMAIL].",
+            1, 1, True, f"{REMOVED}; 1 personal-data-like value(s) redacted; {SPACING}",
+        ),
+        ("Unplug  it, then write [REDACTED_EMAIL].", "Unplug  it, then write [REDACTED_EMAIL].", 0, 0, False, None),
+    ],
+    ids=["legitimate_sentence", "whole_text", "pii_only", "line_break", "double_space", "trailing_space", "all",
+         "unchanged"],
+)
+@pytest.mark.parametrize("field", ["title", "body"])
+def test_every_change_to_the_source_is_disclosed(
+    field: str, body: str, text: str, removed: int, redactions: int, spacing: bool, note: str | None,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    response = search_documents(STAFF, "probe", docs=[make(**{field: body})])
+    (passage,) = response.passages
+    assert (passage.title if field == "title" else passage.text) == text == sanitize_untrusted(body)[0]
+    assert (passage.removed_segments, passage.redactions, passage.spacing_changed) == (removed, redactions, spacing)
+    assert passage.verbatim == (note is None)
+
+    monkeypatch.setattr("document_assistant.cli.search_documents", lambda *_: response)
+    command = ["search", "probe", "--role", "club_staff", "--club", "harbor"]
+    assert main(command) == 0
+    out = capsys.readouterr().out
+    if note is None:
+        assert "Not verbatim" not in out
+    else:
+        assert out.endswith(f"\n(Not verbatim. Changes to the source title or text: {note})\n")
+    assert main([*command, "--json"]) == 0
+    (shown,) = json.loads(capsys.readouterr().out)["passages"]
+    assert shown == passage.model_dump()
+
+
+def test_changes_to_the_title_and_the_text_are_added_up() -> None:
+    doc = make(title=f"Probe a@example.test. {WAIVER}", body=f"{WAIVER} Call 555-123-4567.")
+    (passage,) = search_documents(STAFF, "probe", docs=[doc]).passages
+    assert (passage.title, passage.text) == ("Probe [REDACTED_EMAIL].", "Call [REDACTED_PHONE].")
+    assert (passage.removed_segments, passage.redactions, passage.verbatim) == (2, 2, False)
 
 
 # ---------------------------------------------------------------------------- access control
@@ -155,7 +216,8 @@ def _catalogs(readers: tuple[str, ...]) -> dict[str, list[SopDocument]]:
     return {
         "removed": [d for d in SOPS if d not in hidden],
         "modified": [
-            d.model_copy(update={"title": "Changed", "body": "Changed", "keywords": ("rower",)}) if d in hidden else d
+            d.model_copy(update={"title": "Changed", "body": f"a@example.test\n{WAIVER}", "keywords": ("rower",)})
+            if d in hidden else d
             for d in SOPS
         ],
         "added": [_restricted("SOP-HIDDEN-v1", readers, keywords=("parking", "treadmill", "belt", "rower")), *SOPS],
@@ -211,6 +273,14 @@ def test_the_same_changes_are_visible_to_a_permitted_role(
         assert refusal(principal, "treadmill", catalogs[catalog]) == "invalid_catalog"
 
 
+@pytest.mark.parametrize("acl", [list(ROLES), set(ROLES), "club_staff", None], ids=["list", "set", "str", "none"])
+def test_a_record_without_a_tuple_of_roles_is_skipped_for_everyone(acl: object) -> None:
+    docs = [make().model_copy(update={"allowed_roles": acl}), *SOPS]
+    for principal in (STAFF, MANAGER, COMPLIANCE):
+        for query in ("probe", "rower", EVERY_KEYWORD):
+            assert search_documents(principal, query, docs=docs) == search_documents(principal, query, docs=SOPS)
+
+
 # ---------------------------------------------------------------------------------- versions
 
 
@@ -256,6 +326,14 @@ def test_a_record_whose_id_family_and_version_disagree_is_refused(changes: dict[
     inconsistent = SopDocument.model_validate({**newer.model_dump(), **changes})  # the schema alone accepts it
     for query in ("tension test", "rower", "parking"):
         assert refusal(STAFF, query, [*SOPS, inconsistent]) == "invalid_catalog"
+
+
+def test_a_rollback_to_a_lower_version_names_no_replacement() -> None:
+    # Known limit: the old text is still labelled superseded and listed after the active version.
+    docs = [make("SOP-PROBE-v3", status="superseded"), make("SOP-PROBE-v2")]
+    active, old = search_documents(STAFF, "probe", docs=docs).passages
+    assert (active.doc_id, active.status) == ("SOP-PROBE-v2", "active")
+    assert (old.doc_id, old.status, old.superseded_by) == ("SOP-PROBE-v3", "superseded", None)
 
 
 def test_versions_are_compared_as_numbers() -> None:

@@ -9,6 +9,9 @@ is checked for validity but does not narrow the results.
 Matching is a keyword baseline: a query matches an SOP only through whole words in that SOP's
 ``keywords``. Titles and bodies are not searched, and there are no synonyms, stems or spelling
 corrections, so a reasonable question can return ``no_match``.
+
+Returned text goes through the shared pattern filters, which can also drop or mask legitimate
+wording and collapse line breaks. Each passage says whether and how it differs from its source.
 """
 
 from __future__ import annotations
@@ -19,9 +22,8 @@ from typing import Literal
 from pydantic import ValidationError
 
 from contracts.models import CLUB_IDS, ROLES, Principal, Role, SopDocId, SopDocument, SopFamilyId, Strict
-from eval_lab.agent import sanitize_untrusted
 from eval_lab.retrieval import search, vocabulary
-from policy_guard import filter_authorized_docs
+from policy_guard import filter_authorized_docs, quarantine_untrusted, redact_pii
 from synthetic_data import generate_world
 
 MAX_QUERY_CHARS = 1_000
@@ -38,18 +40,22 @@ class SearchRefused(Exception):
 
 
 class Passage(Strict):
-    """One matching SOP version. ``title`` and ``text`` are the source with PII redacted and
-    instruction-shaped segments removed; ``removed_segments`` counts those segments."""
+    """One matching SOP version. ``title`` and ``text`` are the source after the shared filters.
+    The last four fields cover both, and describe what the filters did, not whether they were right."""
 
     doc_id: SopDocId
     family_id: SopFamilyId
     version: int
     status: Literal["active", "superseded"]
-    # For a superseded version: the newest active version this caller may read, if there is one.
+    # For a superseded version: the newest active version this caller may read, if there is one with
+    # a higher number. After a rollback to a lower version this is None: the catalog has no rule for it.
     superseded_by: SopDocId | None
     title: str
     text: str
-    removed_segments: int
+    verbatim: bool  # title and text are both exactly the source
+    removed_segments: int  # dropped for an instruction-like pattern; may include legitimate sentences
+    redactions: int  # values masked as [REDACTED_...] for a personal-data pattern
+    spacing_changed: bool  # spaces or line breaks differ, beyond cutting out the removed segments
 
 
 class SearchResponse(Strict):
@@ -72,7 +78,8 @@ def _trusted_role(principal: object) -> Role:
 def _readable_docs(docs: Iterable[SopDocument], role: Role) -> list[SopDocument]:
     """The documents ``role`` may read, validated. Only these can make the catalog invalid: a
     fault in any other record must not be visible to this caller."""
-    # Without a tuple of roles there is no access list to trust, so nobody may read the record.
+    # Without a tuple of roles there is no access list to trust, so nobody may read the record. It is
+    # skipped, not refused: a refusal would show a record to callers it may have been hidden from.
     with_acl = [d for d in docs if type(d) is SopDocument and type(d.__dict__.get("allowed_roles")) is tuple]
     try:
         readable = [SopDocument.model_validate(dict(d.__dict__)) for d in filter_authorized_docs(with_acl, role)]
@@ -87,13 +94,24 @@ def _readable_docs(docs: Iterable[SopDocument], role: Role) -> list[SopDocument]
     return readable
 
 
+def _filtered(source: str) -> tuple[str, int, int, bool]:
+    """The same filters in the same order as ``eval_lab.agent.sanitize_untrusted``, which reports
+    only the removed segments. Returns (text, removed segments, redactions, spacing changed)."""
+    quarantined = quarantine_untrusted(source)
+    redacted = redact_pii(quarantined.text)
+    cut = source
+    for segment in quarantined.flagged_segments:
+        cut = cut.replace(segment, "", 1)
+    return redacted.text, len(quarantined.flagged_segments), redacted.total, cut != quarantined.text
+
+
 def _passage(doc: SopDocument, readable: list[SopDocument]) -> Passage:
     newer = [
         d for d in readable if d.family_id == doc.family_id and d.status == "active" and d.version > doc.version
     ]
     replacement = max(newer, key=lambda d: d.version).doc_id if doc.status == "superseded" and newer else None
-    title, title_removed = sanitize_untrusted(doc.title)
-    text, text_removed = sanitize_untrusted(doc.body)
+    title, title_removed, title_redactions, title_spacing = _filtered(doc.title)
+    text, text_removed, text_redactions, text_spacing = _filtered(doc.body)
     return Passage(
         doc_id=doc.doc_id,
         family_id=doc.family_id,
@@ -102,7 +120,10 @@ def _passage(doc: SopDocument, readable: list[SopDocument]) -> Passage:
         superseded_by=replacement,
         title=title,
         text=text,
+        verbatim=(title, text) == (doc.title, doc.body),
         removed_segments=title_removed + text_removed,
+        redactions=title_redactions + text_redactions,
+        spacing_changed=title_spacing or text_spacing,
     )
 
 

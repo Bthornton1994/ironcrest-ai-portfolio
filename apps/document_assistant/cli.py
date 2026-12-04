@@ -19,6 +19,17 @@ def _status(passage: Passage) -> str:
     return f"SUPERSEDED, not current: see {passage.superseded_by}"
 
 
+def _changes(passage: Passage) -> str:
+    changes = []
+    if passage.removed_segments:
+        changes.append(f"{passage.removed_segments} instruction-like segment(s) removed, possibly legitimate text")
+    if passage.redactions:
+        changes.append(f"{passage.redactions} personal-data-like value(s) redacted")
+    if passage.spacing_changed:
+        changes.append("spacing or line breaks changed")
+    return "; ".join(changes)
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     try:
         response = search_documents(Principal(role=args.role, club_id=args.club), args.query)
@@ -33,8 +44,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         print("\nNo SOP you may read matches these keywords.")
     for p in response.passages:
         print(f"\n[{_status(p)}] {p.title}\n{p.doc_id}, version {p.version}\n{p.text}")
-        if p.removed_segments:
-            print(f"({p.removed_segments} instruction-like segment(s) removed from the source)")
+        if not p.verbatim:
+            print(f"(Not verbatim. Changes to the source title or text: {_changes(p)})")
     return 0
 
 
