@@ -310,7 +310,13 @@ details summary { width: fit-content; min-height: 1.5rem; font-weight: 600; }
 .wrap-cell { min-inline-size: 9rem; overflow-wrap: anywhere; }
 .audit-table summary { white-space: nowrap; }
 /* An open detail extends left, under the rest of its row, because its own column is narrow. */
-.audit-table .json-block { inline-size: 26rem; max-width: none; margin-block-start: 1.75rem; margin-inline-start: calc(100% - 26rem); }
+.audit-table .json-block {
+  --detail-size: min(26rem, calc(100vw - 4rem));
+  inline-size: var(--detail-size);
+  max-width: none;
+  margin-block-start: 3rem;
+  margin-inline-start: calc(100% - var(--detail-size));
+}
 
 /* Nine columns must fit the 1188px that a 1280px window leaves, so the widths are fixed shares. */
 .approvals-table { table-layout: fixed; min-inline-size: 72rem; }
