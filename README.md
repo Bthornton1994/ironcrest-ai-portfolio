@@ -132,6 +132,8 @@ Latency, TTFT, throughput, cache and cost figures are produced by a deterministi
 
 Decides every agent tool call in code: permit, ask a person, or refuse. Approvals, kill switches, budget caps and crash recovery are enforced by the engine, and 14 probes check that they hold.
 
+![Overview with a SYNTHETIC DATA badge and 14/14 Proven in the header. It shows six counts, four kill switches that are not engaged, and four budgets. Below, a simulated create_work_order request has the outcome pending approval.](docs/screenshots/control-center-overview.png)
+
 ```text
 packages/*  ->  apps/control_center  ->  artifacts/c1-control-proof  ->  apps/control_center_api  ->  apps/control_center_ui
                 engine, stores, CLI      control_proof.json             loopback FastAPI             React + TypeScript
@@ -163,6 +165,8 @@ Open <http://127.0.0.1:5174>. To serve the production build at <http://127.0.0.1
 - **One record per approval.** The back office has a unique key and refuses a revoked attempt. An uncertain write stays `unknown` until a person reconciles it.
 - **Append-only audit log** of decisions, refusals and operator actions.
 
+![Approvals view listing three pending requests: two create_work_order and one export_vendor_rate_card. Each row shows the caller, matching rule, expiry and arguments, with a required reason field above Approve and Deny buttons.](docs/screenshots/control-center-approvals.png)
+
 ### 14-control proof
 
 One clean run and 13 attacks or failures, 100 checks in total. Each probe starts from new files.
@@ -174,6 +178,8 @@ One clean run and 13 attacks or failures, 100 checks in total. Each probe starts
 | Changes after approval | `kill_switch_after_approval`, `budget_exceeded_after_approval`, `policy_version_drift`, `policy_rules_drift_same_version` |
 | Forbidden tool | `forbidden_tool_override` |
 | Crashes and stalls | `crash_before_write_safe_replay`, `crash_after_write_no_duplicate`, `stalled_writer_cannot_duplicate` |
+
+![Proofs view showing 14/14 Proven for policy ironcrest-control-v1, fingerprint 9c80ceedc2a7, commit f61e8be5 clean. A table lists all 14 probes as Proven, each with every check passed.](docs/screenshots/control-center-proofs.png)
 
 The API shows a proof only if it matches the running policy and has exactly the expected probes and checks.
 
