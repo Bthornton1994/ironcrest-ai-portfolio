@@ -225,14 +225,19 @@ class ControlCenter:
                 part.close()
 
     def enroll_operators(
-        self, operators: tuple[Operator, ...] = DEFAULT_OPERATORS, iterations: int = KDF_ITERATIONS
+        self,
+        operators: tuple[Operator, ...] = DEFAULT_OPERATORS,
+        iterations: int = KDF_ITERATIONS,
+        show: Callable[[dict[str, SecretStr]], None] = lambda _: None,
     ) -> dict[str, SecretStr]:
-        """Enroll operators and return their credentials. Only hashes are kept, so this is the one chance."""
-        issued = {}
-        for operator in operators:
-            credential = new_credential()
-            self.store.enroll(operator, hash_credential(credential, iterations))
-            issued[operator.operator_id] = credential
+        """Enroll all operators, or none, and return their credentials. Only hashes are kept.
+
+        ``show`` gets the credentials before anything is committed. If it fails, or the process stops in it,
+        nobody is enrolled, so no operator is left with a credential that was never seen.
+        """
+        issued = {operator.operator_id: new_credential() for operator in operators}
+        hashed = [(operator, hash_credential(issued[operator.operator_id], iterations)) for operator in operators]
+        self.store.enroll(hashed, lambda: show(issued))
         return issued
 
     # ----------------------------------------------------------------- agent side
@@ -277,7 +282,14 @@ class ControlCenter:
                             "status": "pending",
                         }
                         tx.insert("approvals", **approval)
-                        tx.audit("approval_requested", request.agent_id, "pending", reason, about=approval)
+                        tx.audit(
+                            "approval_requested",
+                            request.agent_id,
+                            "pending",
+                            reason,
+                            about=approval,
+                            rule_ids=list(rule_ids),
+                        )
                     else:
                         execution = self._admit(tx, prepared, approval_id=None)
         except ControlRefused as exc:

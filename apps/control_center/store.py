@@ -14,7 +14,7 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -198,8 +198,16 @@ class AuditEntry:
     detail: dict[str, Any]
 
 
+# The status an approval has now. The engine records an expiry only when it next handles a request, so
+# a stored ``pending`` or ``approved`` can be out of date. Reads must not write, so they work it out.
+_APPROVALS_NOW = """(SELECT approval_id, agent_id, on_behalf_of_role, on_behalf_of_club, tool_name, args_json,
+  target_club_id, idempotency_key, policy_version, policy_fingerprint, created_at_ms, expires_at_ms, decided_by,
+  CASE WHEN status IN ('pending', 'approved') AND expires_at_ms <= ? THEN 'expired' ELSE status END AS status
+  FROM approvals)"""
+
+
 class ControlTx:
-    """One open write transaction."""
+    """One open transaction."""
 
     def __init__(self, db: sqlite3.Connection, now_ms: int):
         self.db = db
@@ -209,6 +217,11 @@ class ControlTx:
         cursor = self.db.execute(sql, params)
         found = cursor.fetchone()
         return None if found is None else {c[0]: v for c, v in zip(cursor.description, found, strict=True)}
+
+    def rows(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        cursor = self.db.execute(sql, params)
+        names = [c[0] for c in cursor.description]
+        return [dict(zip(names, found, strict=True)) for found in cursor.fetchall()]
 
     def insert(self, table: str, **values: Any) -> None:
         marks = ", ".join("?" * len(values))
@@ -348,26 +361,44 @@ class ControlStore:
             # Read after the lock is held, so waiting for it cannot outlive a deadline.
             yield ControlTx(self._db, int(self.clock.now_ms()))
 
+    @contextmanager
+    def snapshot(self) -> Iterator[ControlTx]:
+        """One consistent view of the file. It takes no write lock, and SQLite refuses any change in it."""
+        with self._lock:
+            self._db.execute("PRAGMA query_only = ON")
+            try:
+                self._db.execute("BEGIN")
+                try:
+                    yield ControlTx(self._db, int(self.clock.now_ms()))
+                finally:
+                    if self._db.in_transaction:
+                        self._db.execute("ROLLBACK")
+            finally:
+                self._db.execute("PRAGMA query_only = OFF")
+
     def close(self) -> None:
         with self._lock:
             self._db.close()
 
     # ----------------------------------------------------------------- operators
 
-    def enroll(self, operator: Operator, stored: CredentialHash) -> None:
+    def enroll(self, operators: list[tuple[Operator, CredentialHash]], before_commit: Callable[[], None]) -> None:
+        """Enroll all of them or none. An error in ``before_commit`` also undoes it."""
         with self.transaction() as tx:
-            if tx.row("SELECT 1 FROM operators WHERE operator_id = ?", operator.operator_id):
-                raise ControlRefused("operator_already_enrolled")
-            tx.insert(
-                "operators",
-                operator_id=operator.operator_id,
-                role=operator.role,
-                club_id=operator.club_id,
-                salt=stored.salt,
-                credential_hash=stored.digest,
-                kdf_iterations=stored.iterations,
-            )
-            tx.audit("operator_enrolled", "system", "ok", "enrolled", subject_id=operator.operator_id)
+            for operator, stored in operators:
+                if tx.row("SELECT 1 FROM operators WHERE operator_id = ?", operator.operator_id):
+                    raise ControlRefused("operator_already_enrolled")
+                tx.insert(
+                    "operators",
+                    operator_id=operator.operator_id,
+                    role=operator.role,
+                    club_id=operator.club_id,
+                    salt=stored.salt,
+                    credential_hash=stored.digest,
+                    kdf_iterations=stored.iterations,
+                )
+                tx.audit("operator_enrolled", "system", "ok", "enrolled", subject_id=operator.operator_id)
+            before_commit()
 
     def operator(self, operator_id: str) -> tuple[Operator, CredentialHash] | None:
         row = self._read_one("SELECT * FROM operators WHERE operator_id = ?", operator_id)
@@ -412,6 +443,92 @@ class ControlStore:
             detail = json.loads(row.pop("detail_json"))
             entries.append(AuditEntry(**row, detail=detail))
         return entries
+
+    # ----------------------------------------------------------------- read-only views
+
+    def overview(self) -> dict[str, Any]:
+        """Operators without their hashes, every scope's switch and budget, and counts, all from one moment."""
+        with self.snapshot() as tx:
+            switches = {row["scope"]: row for row in tx.rows("SELECT * FROM kill_switches")}
+            budgets = []
+            for scope in SCOPES:
+                cap = tx.row("SELECT cap_micro_usd FROM budget_caps WHERE scope = ?", scope)
+                assert cap is not None
+                budgets.append({"scope": scope, "cap_micro_usd": cap["cap_micro_usd"], "spent_micro_usd": tx.spent(scope)})
+            approvals = tx.rows(f"SELECT status, COUNT(*) AS n FROM {_APPROVALS_NOW} GROUP BY status", tx.now_ms)
+            executions = tx.rows("SELECT status, COUNT(*) AS n FROM executions GROUP BY status")
+            audit = tx.row("SELECT COUNT(*) AS n FROM audit_log")
+            assert audit is not None
+            return {
+                "operators": tx.rows("SELECT operator_id, role, club_id FROM operators ORDER BY operator_id"),
+                "kill_switches": [switches[scope] for scope in SCOPES],
+                "budgets": budgets,
+                "approvals": {row["status"]: row["n"] for row in approvals},
+                "executions": {row["status"]: row["n"] for row in executions},
+                "audit_entries": audit["n"],
+            }
+
+    def approvals_page(self, limit: int, offset: int, **wanted: str | None) -> tuple[int, list[dict[str, Any]]]:
+        """Approvals, newest first, each with its deciding rules and the operator's decision.
+
+        Those are not columns. They come from the audit entries written in the same transactions.
+        """
+        with self.snapshot() as tx:
+            order = "created_at_ms DESC, approval_id DESC"
+            total, rows = _page(tx, _APPROVALS_NOW, (tx.now_ms,), wanted, order, limit, offset)
+            ids = [row["approval_id"] for row in rows]
+            requested = _entries_about(tx, "approval_requested", ids)
+            decided = _entries_about(tx, "approval_decided", ids)
+        for row in rows:
+            request, decision = requested.get(row["approval_id"]), decided.get(row["approval_id"])
+            row["args"] = json.loads(row.pop("args_json"))
+            row["rule_ids"] = request["detail"].get("rule_ids", []) if request else []
+            row["decision_reason"] = decision["detail"]["note"] if decision else None
+            row["decided_at_ms"] = decision["at_ms"] if decision else None
+        return total, rows
+
+    def executions_page(self, limit: int, offset: int, **wanted: str | None) -> tuple[int, list[dict[str, Any]]]:
+        """Executions, most recently changed first. The admission time comes from the audit log."""
+        with self.snapshot() as tx:
+            order = "updated_at_ms DESC, execution_id DESC"
+            total, rows = _page(tx, "executions", (), wanted, order, limit, offset)
+            admitted = _entries_about(tx, "execution_admitted", [row["execution_id"] for row in rows])
+        for row in rows:
+            row["created_at_ms"] = admitted[row["execution_id"]]["at_ms"]
+            row["result"] = json.loads(row["result_json"]) if row["result_json"] else None
+        return total, rows
+
+    def audit_page(self, limit: int, offset: int, **wanted: str | None) -> tuple[int, list[dict[str, Any]]]:
+        with self.snapshot() as tx:
+            total, rows = _page(tx, "audit_log", (), wanted, "seq DESC", limit, offset)
+        for row in rows:
+            row["detail"] = json.loads(row.pop("detail_json"))
+        return total, rows
+
+
+def _page(
+    tx: ControlTx, source: str, params: tuple[Any, ...], wanted: dict[str, str | None], order: str, limit: int, offset: int
+) -> tuple[int, list[dict[str, Any]]]:
+    """How many rows match, and one page of them. The keys of ``wanted`` are column names from this code."""
+    filters = {column: value for column, value in wanted.items() if value is not None}
+    where = " AND ".join(f"{column} = ?" for column in filters) or "TRUE"
+    params = (*params, *filters.values())
+    count = tx.row(f"SELECT COUNT(*) AS n FROM {source} WHERE {where}", *params)
+    assert count is not None
+    page = f"SELECT * FROM {source} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?"
+    return count["n"], tx.rows(page, *params, limit, offset)
+
+
+def _entries_about(tx: ControlTx, event: str, ids: list[str]) -> dict[str, dict[str, Any]]:
+    """The audit entry of ``event`` that took effect for each id. Refused attempts are left out."""
+    marks = ", ".join("?" * len(ids))
+    rows = tx.rows(
+        "SELECT subject_id, at_ms, detail_json FROM audit_log"
+        f" WHERE event = ? AND outcome <> 'refused' AND subject_id IN ({marks})",
+        event,
+        *ids,
+    )
+    return {row["subject_id"]: {"at_ms": row["at_ms"], "detail": json.loads(row["detail_json"])} for row in rows}
 
 
 class SqliteDeadLetterQueue(DeadLetterQueue):
