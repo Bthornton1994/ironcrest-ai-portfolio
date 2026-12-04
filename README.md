@@ -9,7 +9,7 @@ One monorepo, one shared engineering spine, four projects that solve the same fi
 | # | Project | Status | What it proves |
 | --- | --- | --- | --- |
 | 1 | **AI Evaluation Lab** (`apps/eval_lab`, `apps/eval_lab_api`, `apps/eval_lab_ui`) | Built (CLI, API & UI) | Versioned eval datasets, dual grading (deterministic invariants + calibrated judge), router cost/latency benchmark, release gates that provably fail on seeded defects |
-| 2 | Agent Control Center | Planned | Operating the triage agent: traces, approvals, dead-letter replay, budgets |
+| 2 | **Agent Control Center** (`apps/control_center`, `apps/control_center_api`, `apps/control_center_ui`) | Built (CLI, API & UI) | Default-deny policy in code, single-use approvals, kill switches, budget caps and crash-safe writes, with 14 probes that check each control |
 | 3 | Private Document Assistant | Planned | ACL-aware retrieval over SOPs with Postgres + pgvector parity |
 | 4 | Growth Intelligence Workbench | Planned | Member-retention analytics on the same synthetic world |
 
@@ -19,7 +19,7 @@ One monorepo, one shared engineering spine, four projects that solve the same fi
 | --- | --- |
 | `contracts` | Strict Pydantic v2 models shared by every project (`extra="forbid"`, synthetic flag required) |
 | `synthetic_data` | Seeded generator for clubs, assets, incidents (with PII and duplicate deliveries) and SOPs (superseded versions, restricted docs with canaries, injection payloads) |
-| `policy_guard` | Code-enforced ACL, trusted-principal tool router (role allowlist + schema validation), PII redaction, prompt-injection quarantine, in-memory and durable SQLite idempotency stores with atomic claims, retry with backoff, circuit breaker, dead-letter queue |
+| `policy_guard` | Default-deny policy gateway, code-enforced ACL, trusted-principal tool router (role allowlist + schema validation), PII redaction, prompt-injection quarantine, in-memory and durable SQLite idempotency stores with atomic claims, retry with backoff, circuit breaker, dead-letter queue |
 | `context_assembler` | Token-budgeted context assembly with a hard ceiling and truncation telemetry |
 | `trace_ledger` | SQLite span ledger (OpenTelemetry-style); fails closed on keys and values: every string must belong to a fixed set (tiers, span names, error codes, context sections, defects) or fully match an id, version or hash format, so prompts, reasoning, emails and record text are rejected. Every number must be finite and in range, and foreign keys are enforced. Telemetry is constrained to bounded structured metrics; format and range checks do not exclude all encoded data, and they apply only to writes made through `TraceLedger` |
 
@@ -49,7 +49,7 @@ uv run eval-lab prove-gates
 
 Provenance is strict by default: an unknown git SHA always blocks the provenance gate, and so does a dirty working tree. Commit first, or pass `--allow-dirty` to either command for local iteration; the artifacts then record `git_dirty: true` and `allow_dirty: true`.
 
-### Local API & UI
+### Eval Lab API & UI
 
 Also requires Node 24 and [pnpm](https://pnpm.io/) 10. Run the two `eval-lab` commands above first: the API reads their artifacts.
 
@@ -128,13 +128,89 @@ Latency, TTFT, throughput, cache and cost figures are produced by a deterministi
 - Screen readers, forced-colors mode and non-Chromium browsers have not been tested.
 - Development was on Windows, so the two POSIX file-permission tests have not been run.
 
+## Agent Control Center, Slices C1 & C2
+
+Decides every agent tool call in code: permit, ask a person, or refuse. Approvals, kill switches, budget caps and crash recovery are enforced by the engine, and 14 probes check that they hold.
+
+![Overview with a SYNTHETIC DATA badge and 14/14 Proven in the header. It shows six counts, four kill switches that are not engaged, and four budgets. Below, a simulated create_work_order request has the outcome pending approval.](docs/screenshots/control-center-overview.png)
+
+```text
+packages/*  ->  apps/control_center  ->  artifacts/c1-control-proof  ->  apps/control_center_api  ->  apps/control_center_ui
+                engine, stores, CLI      control_proof.json             loopback FastAPI             React + TypeScript
+```
+
+### Run it
+
+```sh
+uv run control-center demo
+uv run control-center prove-controls
+uv run control-center-api
+```
+
+`demo` runs six steps in the terminal. `prove-controls` writes `artifacts/c1-control-proof/control_proof.json` and exits non-zero unless every control holds. The API serves `127.0.0.1:8001` and keeps its state in `artifacts/c2-control-state`. It prints three synthetic operator credentials once, when it creates that directory. For new ones, pass another `--state-dir`.
+
+In a second terminal, with Node 24 and pnpm 10:
+
+```sh
+pnpm --dir apps/control_center_ui install --frozen-lockfile
+pnpm --dir apps/control_center_ui dev
+```
+
+Open <http://127.0.0.1:5174>. To serve the production build at <http://127.0.0.1:4174> instead, run `build` and then `preview`. The checks are `typecheck`, `test` and `build`, as for the Eval Lab UI.
+
+### Controls
+
+- **Default deny.** 13 rules match on tool, role, club and priority. A forbid wins over an approval requirement, which wins over a permit.
+- **Approvals** cover one exact request, once, for 15 minutes. Kill switch, budget and policy are checked again when the approval is used.
+- **One record per approval.** The back office has a unique key and refuses a revoked attempt. An uncertain write stays `unknown` until a person reconciles it.
+- **Append-only audit log** of decisions, refusals and operator actions.
+
+![Approvals view listing three pending requests: two create_work_order and one export_vendor_rate_card. Each row shows the caller, matching rule, expiry and arguments, with a required reason field above Approve and Deny buttons.](docs/screenshots/control-center-approvals.png)
+
+### 14-control proof
+
+One clean run and 13 attacks or failures, 100 checks in total. Each probe starts from new files.
+
+| Area | Probes |
+| --- | --- |
+| Clean run | `clean_control` |
+| Approval misuse | `agent_self_approval`, `wrong_club_operator_approval`, `tampered_args_replay`, `expired_approval_replay`, `double_consume_approval` |
+| Changes after approval | `kill_switch_after_approval`, `budget_exceeded_after_approval`, `policy_version_drift`, `policy_rules_drift_same_version` |
+| Forbidden tool | `forbidden_tool_override` |
+| Crashes and stalls | `crash_before_write_safe_replay`, `crash_after_write_no_duplicate`, `stalled_writer_cannot_duplicate` |
+
+![Proofs view showing 14/14 Proven for policy ironcrest-control-v1, fingerprint 9c80ceedc2a7, commit f61e8be5 clean. A table lists all 14 probes as Proven, each with every check passed.](docs/screenshots/control-center-proofs.png)
+
+The API shows a proof only if it matches the running policy and has exactly the expected probes and checks.
+
+### API & UI
+
+- **14 endpoints** under `/api/v1`. Reads change nothing. Operator actions need an ID and a credential header each time; there is no login or cookie.
+- **Five views**: Overview (kill switches, budgets, request simulator), Approvals, Executions, Audit, Proofs.
+- **Credentials stay in memory** in the UI and are lost on reload.
+- **Failures stay visible**: the header says `Unavailable`, and the session bar says `Refresh incomplete`, instead of showing an old result as current.
+
+### Threat model
+
+One user, one process, on loopback, with synthetic data. The API checks the Host, Origin, content type and body size, which protects against web pages, not against other programs on the machine. The agent host is trusted: submitting and executing need no credential. The proof file is unsigned. Do not expose the API to a network. [ADR-013](docs/decision-log.md) covers the engine and [ADR-014](docs/decision-log.md) the API.
+
+### Limits
+
+- This is not production authentication, and not exactly-once delivery to an outside system.
+- Development was on Windows, so the POSIX file-mode and `O_NOFOLLOW` tests have not been run locally.
+- The 53 Vitest tests run in jsdom, and their axe checks have contrast disabled.
+- Screen readers, forced-colors mode and non-Chromium browsers have not been tested.
+
+The [walkthrough](docs/control-center-walkthrough.md) has the tradeoffs and a 3-minute demo.
+
 ## Storage parity: SQLite now, Postgres + pgvector later
 
-Everything in Project 1 runs on SQLite. `infra/postgres/schema.sql` and `infra/docker-compose.yml` are **parity templates**: they describe the Postgres 16 + pgvector schema the later projects target, mirroring the SQLite ledger tables. They have **not** been executed — Docker and `psql` are not part of the Project 1 toolchain, and no test touches them. Treat them as reviewed design, not verified infrastructure.
+Projects 1 and 2 run on SQLite. `infra/postgres/schema.sql` and `infra/docker-compose.yml` are **parity templates**: they describe the Postgres 16 + pgvector schema the later projects target, mirroring the SQLite ledger tables. They have **not** been executed — Docker and `psql` are not part of the toolchain for either project, and no test touches them. Treat them as reviewed design, not verified infrastructure.
 
 ## Docs
 
 - [Eval Lab walkthrough](docs/eval-lab-walkthrough.md)
+- [Control Center walkthrough](docs/control-center-walkthrough.md)
 - [Discovery and scoping brief](docs/discovery-and-scoping-brief.md)
 - [Decision log](docs/decision-log.md)
 - [Agent rules](AGENTS.md)

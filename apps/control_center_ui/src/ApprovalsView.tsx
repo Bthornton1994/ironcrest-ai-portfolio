@@ -24,6 +24,7 @@ import {
   integer,
   pageRange,
   readable,
+  WrappingCode,
 } from './ui'
 import { useQuery } from './useQuery'
 
@@ -156,7 +157,7 @@ export function ApprovalsView({
           if (error.status === 401 || error.code === 'operator_authentication_failed') {
             onAuthResult(requestGen, 'rejected')
           } else if (error.status === 409) {
-            headingRef.current?.focus()
+            if (requestGen === latestSessionGenRef.current) headingRef.current?.focus()
             onMutated()
           }
         }
@@ -184,6 +185,7 @@ export function ApprovalsView({
       idempotency_key: item.idempotency_key,
     }
 
+    const requestGen = sessionGen
     const controller = new AbortController()
     controllerRef.current = controller
     setBusyId(item.approval_id)
@@ -194,13 +196,13 @@ export function ApprovalsView({
       if (!controller.signal.aborted) {
         setLastOutcome(response.outcome)
         setActionStatus(`Approval ${item.approval_id} executed: ${response.outcome.status}.`)
-        headingRef.current?.focus()
+        if (requestGen === latestSessionGenRef.current) headingRef.current?.focus()
         onMutated()
       }
     } catch (error) {
       if (!controller.signal.aborted) {
         if (error instanceof ApiClientError && error.status === 409) {
-          headingRef.current?.focus()
+          if (requestGen === latestSessionGenRef.current) headingRef.current?.focus()
           onMutated()
         }
         setActionError(error)
@@ -295,7 +297,7 @@ export function ApprovalsView({
       )}
 
       {query.state === 'ready' && query.data.items.length > 0 && (
-        <Table label="Approvals">
+        <Table label="Approvals" className="compact-table approvals-table">
           <thead>
             <tr>
               <th scope="col">Approval ID</th>
@@ -322,7 +324,7 @@ export function ApprovalsView({
                     <StatusBadge value={item.status} />
                   </td>
                   <td>
-                    <code>{item.tool_name}</code>
+                    <WrappingCode value={item.tool_name} />
                   </td>
                   <td>{item.target_club_id}</td>
                   <td>
@@ -363,24 +365,26 @@ export function ApprovalsView({
                             }}
                           />
                         </label>
-                        <button
-                          type="button"
-                          className="primary"
-                          aria-label={`Approve ${item.approval_id}`}
-                          aria-disabled={busyId !== null}
-                          onClick={() => void decide(item, 'approve')}
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          className="danger"
-                          aria-label={`Deny ${item.approval_id}`}
-                          aria-disabled={busyId !== null}
-                          onClick={() => void decide(item, 'deny')}
-                        >
-                          Deny
-                        </button>
+                        <div className="decision-buttons">
+                          <button
+                            type="button"
+                            className="primary"
+                            aria-label={`Approve ${item.approval_id}`}
+                            aria-disabled={busyId !== null}
+                            onClick={() => void decide(item, 'approve')}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            className="danger"
+                            aria-label={`Deny ${item.approval_id}`}
+                            aria-disabled={busyId !== null}
+                            onClick={() => void decide(item, 'deny')}
+                          >
+                            Deny
+                          </button>
+                        </div>
                       </div>
                     ) : item.status === 'approved' ? (
                       <button

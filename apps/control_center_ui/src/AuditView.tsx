@@ -9,6 +9,7 @@ import {
   formatUtc,
   integer,
   pageRange,
+  WrappingCode,
 } from './ui'
 import { useQuery } from './useQuery'
 
@@ -132,7 +133,7 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
       )}
 
       {query.state === 'ready' && query.data.items.length > 0 && (
-        <Table label="Audit log">
+        <Table label="Audit log" className="compact-table audit-table">
           <thead>
             <tr>
               <th scope="col" className="number">
@@ -167,12 +168,12 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
                   <td>
                     <StatusBadge value={entry.outcome} />
                   </td>
-                  <td>
-                    <code>{entry.reason_code}</code>
+                  <td className="wrap-cell">
+                    <WrappingCode value={entry.reason_code} />
                   </td>
-                  <td>{entry.tool_name ? <code>{entry.tool_name}</code> : '—'}</td>
+                  <td className="wrap-cell">{entry.tool_name ? <WrappingCode value={entry.tool_name} /> : '—'}</td>
                   <td>{entry.club_id ?? '—'}</td>
-                  <td>{entry.subject_id ? <code>{entry.subject_id}</code> : '—'}</td>
+                  <td className="wrap-cell">{entry.subject_id ? <code>{entry.subject_id}</code> : '—'}</td>
                   <td>
                     {hasDetail ? (
                       <details>
