@@ -2,18 +2,27 @@ import { useCallback, useEffect, useState } from 'react'
 
 type Loader<T> = (signal: AbortSignal) => Promise<T>
 type QueryState<T> =
-  | { state: 'loading' }
-  | { state: 'ready'; data: T }
-  | { state: 'error'; error: unknown }
+  | { state: 'loading'; refreshing?: false }
+  | { state: 'ready'; data: T; refreshing: boolean }
+  | { state: 'error'; error: unknown; refreshing?: false }
 export type Query<T> = QueryState<T> & { retry: () => void }
 
-export function useQuery<T>(load: Loader<T>, refreshKey = 0): Query<T> {
+export interface QueryOptions {
+  keepPreviousData?: boolean
+}
+
+export function useQuery<T>(
+  load: Loader<T>,
+  refreshKey = 0,
+  options?: QueryOptions,
+): Query<T> {
+  const keepPreviousData = options?.keepPreviousData ?? false
   const [attempt, setAttempt] = useState(0)
   const [result, setResult] = useState<{
     load: Loader<T>
     attempt: number
     refreshKey: number
-    query: QueryState<T>
+    query: { state: 'ready'; data: T } | { state: 'error'; error: unknown }
   }>()
   const retry = useCallback(() => setAttempt((current) => current + 1), [])
 
@@ -36,9 +45,20 @@ export function useQuery<T>(load: Loader<T>, refreshKey = 0): Query<T> {
 
   const isExact =
     result?.load === load && result.attempt === attempt && result.refreshKey === refreshKey
-  const isBackgroundRefresh =
-    result?.load === load && result.attempt === attempt && result.query.state === 'ready'
-  const query: QueryState<T> =
-    isExact || isBackgroundRefresh ? result.query : { state: 'loading' }
-  return { ...query, retry }
+  if (isExact && result) {
+    if (result.query.state === 'ready') {
+      return { state: 'ready', data: result.query.data, refreshing: false, retry }
+    }
+    return { state: 'error', error: result.query.error, retry }
+  }
+
+  const canKeepReady =
+    result?.query.state === 'ready' &&
+    result.attempt === attempt &&
+    (result.load === load || keepPreviousData)
+  if (canKeepReady && result.query.state === 'ready') {
+    return { state: 'ready', data: result.query.data, refreshing: true, retry }
+  }
+
+  return { state: 'loading', retry }
 }

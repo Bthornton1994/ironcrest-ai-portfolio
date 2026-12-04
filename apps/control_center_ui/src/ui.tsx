@@ -48,6 +48,7 @@ const statusToneMap: Record<string, BadgeTone> = {
   approved: 'ok',
   closed: 'ok',
   running: 'ok',
+  not_engaged: 'ok',
   proven: 'ok',
   pass: 'ok',
   permit: 'ok',
@@ -76,10 +77,32 @@ const statusToneMap: Record<string, BadgeTone> = {
   consumed: 'neutral',
   deduplicated: 'neutral',
   unavailable: 'neutral',
+  unverified: 'neutral',
 }
 
 export function statusTone(value: string): BadgeTone {
   return Object.hasOwn(statusToneMap, value) ? statusToneMap[value] : 'neutral'
+}
+
+export function proofStatusSummary(
+  proven: boolean,
+  probes: readonly { proven: boolean }[],
+): { tone: BadgeTone; value: string; label: string } {
+  const total = probes.length
+  const passed = probes.filter((item) => item.proven).length
+  const failed = total - passed
+  if (proven && failed === 0) {
+    return {
+      tone: 'ok',
+      value: 'proven',
+      label: `${integer(passed)}/${integer(total)} Proven`,
+    }
+  }
+  return {
+    tone: 'danger',
+    value: 'failed',
+    label: `${integer(failed)}/${integer(total)} Failed`,
+  }
 }
 
 export function StatusBadge({
@@ -94,17 +117,38 @@ export function StatusBadge({
   return <span className={`badge tone-${tone ?? statusTone(value)}`}>{label ?? readable(value)}</span>
 }
 
+export function FingerprintDisclosure({
+  value,
+  shortLength = 12,
+  label,
+}: {
+  value: string
+  shortLength?: number
+  label: string
+}) {
+  return (
+    <details className="fingerprint-disclosure">
+      <summary aria-label={`${label}: ${value.slice(0, shortLength)} (expand full hash)`}>
+        <code title={value}>{value.slice(0, shortLength)}</code>
+      </summary>
+      <code className="full-hash">{value}</code>
+    </details>
+  )
+}
+
 export function ErrorStatus({
   error,
   label,
+  id,
   onRetry,
 }: {
   error: unknown
   label?: string
+  id?: string
   onRetry?: () => void
 }) {
   const message = (
-    <p className="notice error" role="alert">
+    <p id={id} className="notice error" role="alert">
       {errorMessage(error)}
     </p>
   )
@@ -169,6 +213,7 @@ export function Pager({
   limit,
   total,
   label,
+  loading = false,
   announce = true,
   onChange,
 }: {
@@ -176,20 +221,31 @@ export function Pager({
   limit: number
   total: number
   label: string
+  loading?: boolean
   announce?: boolean
   onChange: (offset: number) => void
 }) {
   if (total <= limit && offset === 0) return null
+  const prevDisabled = loading || offset === 0
+  const nextDisabled = loading || offset + limit >= total
   return (
     <nav className="pager" aria-label={`${label} pagination`}>
-      <button type="button" onClick={() => onChange(Math.max(0, offset - limit))} disabled={offset === 0}>
+      <button
+        type="button"
+        aria-disabled={prevDisabled}
+        onClick={() => {
+          if (!prevDisabled) onChange(Math.max(0, offset - limit))
+        }}
+      >
         Previous
       </button>
       <span role={announce ? 'status' : undefined}>{pageRange(offset, limit, total)}</span>
       <button
         type="button"
-        onClick={() => onChange(offset + limit)}
-        disabled={offset + limit >= total}
+        aria-disabled={nextDisabled}
+        onClick={() => {
+          if (!nextDisabled) onChange(offset + limit)
+        }}
       >
         Next
       </button>
@@ -197,11 +253,19 @@ export function Pager({
   )
 }
 
-export function OutcomePanel({ title, outcome }: { title: string; outcome: OutcomeModel }) {
+export function OutcomePanel({
+  title,
+  outcome,
+  headingLevel = 3,
+}: {
+  title: string
+  outcome: OutcomeModel
+  headingLevel?: 3 | 4
+}) {
   return (
     <section className="outcome-panel" aria-label={title}>
       <div className="section-heading">
-        <h4>{title}</h4>
+        {headingLevel === 3 ? <h3>{title}</h3> : <h4>{title}</h4>}
         <StatusBadge value={outcome.status} />
       </div>
       <dl className="outcome-meta">

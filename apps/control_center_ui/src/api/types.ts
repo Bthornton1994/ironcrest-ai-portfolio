@@ -283,6 +283,8 @@ export interface ControlProofResponse extends Synthetic {
   probes: ProbeResult[]
 }
 
+export type SessionVerificationState = 'unverified' | 'verified' | 'rejected'
+
 export interface OperatorSession {
   operatorId: string
   credential: string

@@ -27,11 +27,12 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
     (signal: AbortSignal) => api.audit(filters, offset, PAGE_LIMIT, signal),
     [filters, offset],
   )
-  const query = useQuery(loadAudit, refreshKey)
+  const query = useQuery(loadAudit, refreshKey, { keepPreviousData: true })
 
   useEffect(() => {
     if (
       query.state === 'ready' &&
+      !query.refreshing &&
       query.data.items.length === 0 &&
       query.data.total > 0 &&
       offset >= query.data.total
@@ -47,7 +48,7 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
   }
 
   const listSummary =
-    query.state === 'loading'
+    query.state === 'loading' || query.refreshing
       ? 'Loading audit log…'
       : query.state === 'error'
         ? ''
@@ -116,63 +117,63 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
 
       {query.state === 'ready' && query.data.items.length > 0 && (
         <Table label="Audit log">
-            <thead>
-              <tr>
-                <th scope="col" className="number">
-                  Seq
-                </th>
-                <th scope="col">Timestamp</th>
-                <th scope="col">Event</th>
-                <th scope="col">Actor</th>
-                <th scope="col">Outcome</th>
-                <th scope="col">Reason Code</th>
-                <th scope="col">Tool</th>
-                <th scope="col">Club</th>
-                <th scope="col">Subject</th>
-                <th scope="col">Detail</th>
-              </tr>
-            </thead>
-            <tbody>
-              {query.data.items.map((entry) => {
-                const hasDetail = Object.keys(entry.detail).length > 0
-                return (
-                  <tr key={entry.seq}>
-                    <th scope="row" className="number">
-                      {integer(entry.seq)}
-                    </th>
-                    <td>{formatUtc(entry.at_ms)}</td>
-                    <td>
-                      <code>{entry.event}</code>
-                    </td>
-                    <td>
-                      <code>{entry.actor}</code>
-                    </td>
-                    <td>
-                      <StatusBadge value={entry.outcome} />
-                    </td>
-                    <td>
-                      <code>{entry.reason_code}</code>
-                    </td>
-                    <td>{entry.tool_name ? <code>{entry.tool_name}</code> : '—'}</td>
-                    <td>{entry.club_id ?? '—'}</td>
-                    <td>{entry.subject_id ? <code>{entry.subject_id}</code> : '—'}</td>
-                    <td>
-                      {hasDetail ? (
-                        <details>
-                          <summary>JSON</summary>
-                          <pre className="json-block">
-                            <code>{JSON.stringify(entry.detail, null, 2)}</code>
-                          </pre>
-                        </details>
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </Table>
+          <thead>
+            <tr>
+              <th scope="col" className="number">
+                Seq
+              </th>
+              <th scope="col">Timestamp</th>
+              <th scope="col">Event</th>
+              <th scope="col">Actor</th>
+              <th scope="col">Outcome</th>
+              <th scope="col">Reason Code</th>
+              <th scope="col">Tool</th>
+              <th scope="col">Club</th>
+              <th scope="col">Subject</th>
+              <th scope="col">Detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            {query.data.items.map((entry) => {
+              const hasDetail = Object.keys(entry.detail).length > 0
+              return (
+                <tr key={entry.seq}>
+                  <th scope="row" className="number">
+                    {integer(entry.seq)}
+                  </th>
+                  <td>{formatUtc(entry.at_ms)}</td>
+                  <td>
+                    <code>{entry.event}</code>
+                  </td>
+                  <td>
+                    <code>{entry.actor}</code>
+                  </td>
+                  <td>
+                    <StatusBadge value={entry.outcome} />
+                  </td>
+                  <td>
+                    <code>{entry.reason_code}</code>
+                  </td>
+                  <td>{entry.tool_name ? <code>{entry.tool_name}</code> : '—'}</td>
+                  <td>{entry.club_id ?? '—'}</td>
+                  <td>{entry.subject_id ? <code>{entry.subject_id}</code> : '—'}</td>
+                  <td>
+                    {hasDetail ? (
+                      <details>
+                        <summary>JSON</summary>
+                        <pre className="json-block">
+                          <code>{JSON.stringify(entry.detail, null, 2)}</code>
+                        </pre>
+                      </details>
+                    ) : (
+                      '—'
+                    )}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </Table>
       )}
 
       {query.state === 'ready' && (query.data.total > 0 || offset > 0) && (
@@ -181,6 +182,7 @@ export function AuditView({ refreshKey }: { refreshKey: number }) {
           limit={query.data.limit}
           total={query.data.total}
           label="Audit"
+          loading={query.refreshing}
           announce={false}
           onChange={setOffset}
         />

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { api } from './api/client'
+import { ApiClientError, api } from './api/client'
 import {
   ALL_TOOLS,
   CALLER_ROLES,
@@ -111,10 +111,12 @@ export function OverviewView({
   overview,
   session,
   onMutated,
+  onAuthResult,
 }: {
   overview: Query<OverviewResponse>
   session: OperatorSession | null
   onMutated: () => void
+  onAuthResult: (state: 'verified' | 'rejected') => void
 }) {
   const agents =
     overview.state === 'ready' && overview.data.agents.length > 0
@@ -132,11 +134,13 @@ export function OverviewView({
               switches={data.kill_switches}
               session={session}
               onMutated={onMutated}
+              onAuthResult={onAuthResult}
             />
             <BudgetsSection
               budgets={data.budgets}
               session={session}
               onMutated={onMutated}
+              onAuthResult={onAuthResult}
             />
           </>
         )}
@@ -187,41 +191,54 @@ function KillSwitchesSection({
   switches,
   session,
   onMutated,
+  onAuthResult,
 }: {
   switches: KillSwitchItem[]
   session: OperatorSession | null
   onMutated: () => void
+  onAuthResult: (state: 'verified' | 'rejected') => void
 }) {
   const [reasons, setReasons] = useState<Partial<Record<ScopeId, string>>>({})
   const [busyScope, setBusyScope] = useState<ScopeId | null>(null)
+  const [invalidScope, setInvalidScope] = useState<ScopeId | null>(null)
   const [statusMsg, setStatusMsg] = useState('')
-  const [errorMsg, setErrorMsg] = useState<unknown>(null)
+  const [errorState, setErrorState] = useState<{ error: unknown; seq: number } | null>(null)
   const controllerRef = useRef<AbortController | null>(null)
+  const reasonRefs = useRef<Partial<Record<ScopeId, HTMLInputElement | null>>>({})
 
   useEffect(() => () => controllerRef.current?.abort(), [])
 
+  function setError(error: unknown) {
+    setErrorState((current) => ({ error, seq: (current?.seq ?? 0) + 1 }))
+  }
+
   async function toggle(item: KillSwitchItem) {
-    if (busyScope) return
+    if (busyScope !== null) return
     const reason = (reasons[item.scope] ?? '').trim()
     if (!session) {
-      setErrorMsg(new Error('Activate an operator session before changing kill switches.'))
+      setInvalidScope(null)
+      setError(new Error('Activate an operator session before changing kill switches.'))
       return
     }
     if (!reason) {
-      setErrorMsg(new Error(`Enter a reason before changing the ${item.scope} kill switch.`))
+      setInvalidScope(item.scope)
+      setError(new Error(`Enter a reason before changing the ${item.scope} kill switch.`))
+      reasonRefs.current[item.scope]?.focus()
       return
     }
 
     const controller = new AbortController()
     controllerRef.current = controller
     setBusyScope(item.scope)
-    setErrorMsg(null)
+    setInvalidScope(null)
+    setErrorState(null)
     setStatusMsg('')
 
     try {
       const nextEngaged = !item.engaged
       await api.setKillSwitch(item.scope, nextEngaged, reason, session, controller.signal)
       if (!controller.signal.aborted) {
+        onAuthResult('verified')
         setReasons((prev) => ({ ...prev, [item.scope]: '' }))
         setStatusMsg(
           `Kill switch ${item.scope} ${nextEngaged ? 'engaged' : 'disengaged'}.`,
@@ -229,7 +246,16 @@ function KillSwitchesSection({
         onMutated()
       }
     } catch (error) {
-      if (!controller.signal.aborted) setErrorMsg(error)
+      if (!controller.signal.aborted) {
+        if (error instanceof ApiClientError) {
+          if (error.status === 401 || error.code === 'operator_authentication_failed') {
+            onAuthResult('rejected')
+          } else if (error.status === 409) {
+            onMutated()
+          }
+        }
+        setError(error)
+      }
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null
       setBusyScope(null)
@@ -241,7 +267,13 @@ function KillSwitchesSection({
       <div className="section-heading">
         <h3 id="kill-switches-heading">Kill Switches</h3>
       </div>
-      {errorMsg != null && <ErrorStatus error={errorMsg} />}
+      <p className="role-hint">
+        Club managers act within their own club; corporate compliance is required for global kill
+        switches and budget caps.
+      </p>
+      {errorState != null && (
+        <ErrorStatus key={errorState.seq} id="kill-switches-error" error={errorState.error} />
+      )}
       <p className="notice" role="status">
         {statusMsg}
       </p>
@@ -258,6 +290,7 @@ function KillSwitchesSection({
           {switches.map((item) => {
             const actionLabel = item.engaged ? 'Disengage' : 'Engage'
             const isBusy = busyScope === item.scope
+            const isInvalid = invalidScope === item.scope
             return (
               <tr key={item.scope}>
                 <th scope="row">
@@ -265,8 +298,8 @@ function KillSwitchesSection({
                 </th>
                 <td>
                   <StatusBadge
-                    value={item.engaged ? 'engaged' : 'running'}
-                    label={item.engaged ? 'Engaged' : 'Running'}
+                    value={item.engaged ? 'engaged' : 'not_engaged'}
+                    label={item.engaged ? 'Engaged' : 'Not engaged'}
                   />
                 </td>
                 <td>
@@ -282,22 +315,33 @@ function KillSwitchesSection({
                 </td>
                 <td>
                   <div className="inline-action">
-                    <input
-                      type="text"
-                      aria-label={`Reason for ${item.scope} kill switch`}
-                      placeholder="Reason"
-                      value={reasons[item.scope] ?? ''}
-                      disabled={isBusy}
-                      onChange={(event) => {
-                        const value = event.currentTarget.value
-                        setReasons((prev) => ({ ...prev, [item.scope]: value }))
-                      }}
-                    />
+                    <label className="inline-field">
+                      <span>
+                        Reason (required)
+                        <span className="sr-only"> for {item.scope} kill switch</span>
+                      </span>
+                      <input
+                        ref={(element) => {
+                          reasonRefs.current[item.scope] = element
+                        }}
+                        type="text"
+                        maxLength={280}
+                        value={reasons[item.scope] ?? ''}
+                        readOnly={isBusy}
+                        aria-invalid={isInvalid}
+                        aria-describedby={isInvalid ? 'kill-switches-error' : undefined}
+                        onChange={(event) => {
+                          const value = event.currentTarget.value
+                          setReasons((prev) => ({ ...prev, [item.scope]: value }))
+                          if (isInvalid) setInvalidScope(null)
+                        }}
+                      />
+                    </label>
                     <button
                       type="button"
                       className={item.engaged ? undefined : 'danger'}
                       aria-label={`${actionLabel} ${item.scope} kill switch`}
-                      disabled={busyScope !== null}
+                      aria-disabled={busyScope !== null}
                       onClick={() => void toggle(item)}
                     >
                       {isBusy ? 'Saving…' : actionLabel}
@@ -317,59 +361,88 @@ function BudgetsSection({
   budgets,
   session,
   onMutated,
+  onAuthResult,
 }: {
   budgets: BudgetItem[]
   session: OperatorSession | null
   onMutated: () => void
+  onAuthResult: (state: 'verified' | 'rejected') => void
 }) {
   const [caps, setCaps] = useState<Partial<Record<ScopeId, string>>>({})
   const [reasons, setReasons] = useState<Partial<Record<ScopeId, string>>>({})
   const [busyScope, setBusyScope] = useState<ScopeId | null>(null)
+  const [invalidField, setInvalidField] = useState<{
+    scope: ScopeId
+    field: 'cap' | 'reason'
+  } | null>(null)
   const [statusMsg, setStatusMsg] = useState('')
-  const [errorMsg, setErrorMsg] = useState<unknown>(null)
+  const [errorState, setErrorState] = useState<{ error: unknown; seq: number } | null>(null)
   const controllerRef = useRef<AbortController | null>(null)
+  const capRefs = useRef<Partial<Record<ScopeId, HTMLInputElement | null>>>({})
+  const reasonRefs = useRef<Partial<Record<ScopeId, HTMLInputElement | null>>>({})
 
   useEffect(() => () => controllerRef.current?.abort(), [])
 
+  function setError(error: unknown) {
+    setErrorState((current) => ({ error, seq: (current?.seq ?? 0) + 1 }))
+  }
+
   async function updateCap(item: BudgetItem) {
-    if (busyScope) return
+    if (busyScope !== null) return
     if (!session) {
-      setErrorMsg(new Error('Activate a compliance operator session before updating budget caps.'))
+      setInvalidField(null)
+      setError(new Error('Activate a compliance operator session before updating budget caps.'))
       return
     }
     const rawCap = (caps[item.scope] ?? microUsdToInput(item.cap_micro_usd)).trim()
     const capUsd = Number(rawCap)
     if (rawCap === '' || !Number.isFinite(capUsd) || capUsd < 0) {
-      setErrorMsg(new Error(`Enter a valid non-negative USD cap for ${item.scope}.`))
+      setInvalidField({ scope: item.scope, field: 'cap' })
+      setError(new Error(`Enter a valid non-negative USD cap for ${item.scope}.`))
+      capRefs.current[item.scope]?.focus()
       return
     }
     const reason = (reasons[item.scope] ?? '').trim()
     if (!reason) {
-      setErrorMsg(new Error(`Enter a reason before updating the ${item.scope} budget cap.`))
+      setInvalidField({ scope: item.scope, field: 'reason' })
+      setError(new Error(`Enter a reason before updating the ${item.scope} budget cap.`))
+      reasonRefs.current[item.scope]?.focus()
       return
     }
 
     const controller = new AbortController()
     controllerRef.current = controller
     setBusyScope(item.scope)
-    setErrorMsg(null)
+    setInvalidField(null)
+    setErrorState(null)
     setStatusMsg('')
 
     try {
       const response = await api.setBudgetCap(item.scope, capUsd, reason, session, controller.signal)
       if (!controller.signal.aborted) {
+        onAuthResult('verified')
         setReasons((prev) => ({ ...prev, [item.scope]: '' }))
-        setCaps((prev) => ({
-          ...prev,
-          [item.scope]: microUsdToInput(response.budget.cap_micro_usd),
-        }))
+        setCaps((prev) => {
+          const next = { ...prev }
+          delete next[item.scope]
+          return next
+        })
         setStatusMsg(
           `Budget cap for ${item.scope} updated to ${usdFromMicro(response.budget.cap_micro_usd)}.`,
         )
         onMutated()
       }
     } catch (error) {
-      if (!controller.signal.aborted) setErrorMsg(error)
+      if (!controller.signal.aborted) {
+        if (error instanceof ApiClientError) {
+          if (error.status === 401 || error.code === 'operator_authentication_failed') {
+            onAuthResult('rejected')
+          } else if (error.status === 409) {
+            onMutated()
+          }
+        }
+        setError(error)
+      }
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null
       setBusyScope(null)
@@ -381,7 +454,9 @@ function BudgetsSection({
       <div className="section-heading">
         <h3 id="budgets-heading">Budgets</h3>
       </div>
-      {errorMsg != null && <ErrorStatus error={errorMsg} />}
+      {errorState != null && (
+        <ErrorStatus key={errorState.seq} id="budgets-error" error={errorState.error} />
+      )}
       <p className="notice" role="status">
         {statusMsg}
       </p>
@@ -407,6 +482,9 @@ function BudgetsSection({
             const clamped = Math.max(0, Math.min(100, Math.round(item.utilization_pct)))
             const fillTone = clamped >= 90 ? 'util-danger' : clamped >= 70 ? 'util-warn' : ''
             const isBusy = busyScope === item.scope
+            const capInvalid = invalidField?.scope === item.scope && invalidField.field === 'cap'
+            const reasonInvalid =
+              invalidField?.scope === item.scope && invalidField.field === 'reason'
             const defaultCap = microUsdToInput(item.cap_micro_usd)
             return (
               <tr key={item.scope}>
@@ -433,33 +511,55 @@ function BudgetsSection({
                 </td>
                 <td>
                   <div className="inline-action">
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      aria-label={`Cap USD for ${item.scope} budget`}
-                      value={caps[item.scope] ?? defaultCap}
-                      disabled={isBusy}
-                      onChange={(event) => {
-                        const value = event.currentTarget.value
-                        setCaps((prev) => ({ ...prev, [item.scope]: value }))
-                      }}
-                    />
-                    <input
-                      type="text"
-                      aria-label={`Reason for ${item.scope} budget cap`}
-                      placeholder="Reason"
-                      value={reasons[item.scope] ?? ''}
-                      disabled={isBusy}
-                      onChange={(event) => {
-                        const value = event.currentTarget.value
-                        setReasons((prev) => ({ ...prev, [item.scope]: value }))
-                      }}
-                    />
+                    <label className="inline-field inline-field-compact">
+                      <span>
+                        Cap (USD)
+                        <span className="sr-only"> for {item.scope} budget</span>
+                      </span>
+                      <input
+                        ref={(element) => {
+                          capRefs.current[item.scope] = element
+                        }}
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={caps[item.scope] ?? defaultCap}
+                        readOnly={isBusy}
+                        aria-invalid={capInvalid}
+                        aria-describedby={capInvalid ? 'budgets-error' : undefined}
+                        onChange={(event) => {
+                          const value = event.currentTarget.value
+                          setCaps((prev) => ({ ...prev, [item.scope]: value }))
+                          if (capInvalid) setInvalidField(null)
+                        }}
+                      />
+                    </label>
+                    <label className="inline-field">
+                      <span>
+                        Reason (required)
+                        <span className="sr-only"> for {item.scope} budget cap</span>
+                      </span>
+                      <input
+                        ref={(element) => {
+                          reasonRefs.current[item.scope] = element
+                        }}
+                        type="text"
+                        maxLength={280}
+                        value={reasons[item.scope] ?? ''}
+                        readOnly={isBusy}
+                        aria-invalid={reasonInvalid}
+                        aria-describedby={reasonInvalid ? 'budgets-error' : undefined}
+                        onChange={(event) => {
+                          const value = event.currentTarget.value
+                          setReasons((prev) => ({ ...prev, [item.scope]: value }))
+                          if (reasonInvalid) setInvalidField(null)
+                        }}
+                      />
+                    </label>
                     <button
                       type="button"
-                      aria-label={`Update ${item.scope} budget cap`}
-                      disabled={busyScope !== null}
+                      aria-label={`Update cap for ${item.scope} budget`}
+                      aria-disabled={busyScope !== null}
                       onClick={() => void updateCap(item)}
                     >
                       {isBusy ? 'Saving…' : 'Update cap'}
@@ -489,38 +589,52 @@ function RequestSimulator({
   const [toolName, setToolName] = useState(initial.tool_name)
   const [idempotencyKey, setIdempotencyKey] = useState(initial.idempotency_key)
   const [argsText, setArgsText] = useState(JSON.stringify(initial.arguments, null, 2))
+  const [argsInvalid, setArgsInvalid] = useState(false)
   const [submitting, setSubmitting] = useState(false)
-  const [errorMsg, setErrorMsg] = useState<unknown>(null)
+  const [errorState, setErrorState] = useState<{ error: unknown; seq: number } | null>(null)
   const [outcome, setOutcome] = useState<OutcomeModel | null>(null)
   const controllerRef = useRef<AbortController | null>(null)
+  const argsRef = useRef<HTMLTextAreaElement | null>(null)
 
   useEffect(() => () => controllerRef.current?.abort(), [])
 
   const agentOptions = agents.includes(agentId) ? agents : [...agents, agentId]
 
+  function setError(error: unknown) {
+    setErrorState((current) => ({ error, seq: (current?.seq ?? 0) + 1 }))
+  }
+
   function applyPreset(preset: SimulatorPreset) {
+    if (submitting) return
     setAgentId(preset.request.agent_id)
     setCallerRole(preset.request.caller_role)
     setCallerClub(preset.request.caller_club_id)
     setToolName(preset.request.tool_name)
     setIdempotencyKey(preset.request.idempotency_key)
     setArgsText(JSON.stringify(preset.request.arguments, null, 2))
-    setErrorMsg(null)
+    setArgsInvalid(false)
+    setErrorState(null)
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (controllerRef.current) return
 
+    setOutcome(null)
+
     let parsedArgs: unknown
     try {
       parsedArgs = JSON.parse(argsText)
     } catch {
-      setErrorMsg(new Error('Arguments must be a valid JSON object.'))
+      setArgsInvalid(true)
+      setError(new Error('Arguments must be a valid JSON object.'))
+      argsRef.current?.focus()
       return
     }
     if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
-      setErrorMsg(new Error('Arguments must be a JSON object.'))
+      setArgsInvalid(true)
+      setError(new Error('Arguments must be a JSON object.'))
+      argsRef.current?.focus()
       return
     }
 
@@ -537,7 +651,8 @@ function RequestSimulator({
     const controller = new AbortController()
     controllerRef.current = controller
     setSubmitting(true)
-    setErrorMsg(null)
+    setArgsInvalid(false)
+    setErrorState(null)
 
     try {
       const response = await api.submitRequest(payload, controller.signal)
@@ -546,7 +661,12 @@ function RequestSimulator({
         onMutated()
       }
     } catch (error) {
-      if (!controller.signal.aborted) setErrorMsg(error)
+      if (!controller.signal.aborted) {
+        if (error instanceof ApiClientError && error.status === 409) {
+          onMutated()
+        }
+        setError(error)
+      }
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null
       setSubmitting(false)
@@ -563,7 +683,7 @@ function RequestSimulator({
           <button
             key={preset.id}
             type="button"
-            disabled={submitting}
+            aria-disabled={submitting}
             onClick={() => applyPreset(preset)}
           >
             {preset.label}
@@ -633,7 +753,7 @@ function RequestSimulator({
             <input
               type="text"
               value={idempotencyKey}
-              disabled={submitting}
+              readOnly={submitting}
               onChange={(event) => setIdempotencyKey(event.currentTarget.value)}
             />
           </label>
@@ -641,9 +761,15 @@ function RequestSimulator({
         <label className="field">
           Arguments (JSON)
           <textarea
+            ref={argsRef}
             value={argsText}
-            disabled={submitting}
-            onChange={(event) => setArgsText(event.currentTarget.value)}
+            readOnly={submitting}
+            aria-invalid={argsInvalid}
+            aria-describedby={argsInvalid ? 'simulator-error' : undefined}
+            onChange={(event) => {
+              setArgsText(event.currentTarget.value)
+              if (argsInvalid) setArgsInvalid(false)
+            }}
           />
         </label>
         <div className="simulator-actions">
@@ -655,12 +781,14 @@ function RequestSimulator({
           </span>
         </div>
       </form>
-      {errorMsg != null && (
-        <p className="notice error" role="alert">
-          {errorMessage(errorMsg)}
+      {errorState != null && (
+        <p key={errorState.seq} id="simulator-error" className="notice error" role="alert">
+          {errorMessage(errorState.error)}
         </p>
       )}
-      {outcome && <OutcomePanel title="Simulated Request Outcome" outcome={outcome} />}
+      {outcome && (
+        <OutcomePanel title="Simulated Request Outcome" outcome={outcome} headingLevel={4} />
+      )}
     </section>
   )
 }

@@ -1,5 +1,12 @@
 import type { ControlProofResponse } from './api/types'
-import { QueryContent, StatusBadge, Table, integer, shortFingerprint } from './ui'
+import {
+  FingerprintDisclosure,
+  QueryContent,
+  StatusBadge,
+  Table,
+  integer,
+  proofStatusSummary,
+} from './ui'
 import type { Query } from './useQuery'
 
 export function ProofsView({ proof }: { proof: Query<ControlProofResponse> }) {
@@ -8,31 +15,28 @@ export function ProofsView({ proof }: { proof: Query<ControlProofResponse> }) {
       <h2>Proofs</h2>
       <QueryContent query={proof} label="control proofs">
         {(data) => {
-          const provenCount = data.probes.filter((item) => item.proven).length
-          const totalCount = data.probes.length
+          const summary = proofStatusSummary(data.proven, data.probes)
           return (
             <>
               <div className="proof-meta">
-                <StatusBadge
-                  value={data.proven ? 'proven' : 'failed'}
-                  label={
-                    data.proven
-                      ? `${integer(provenCount)}/${integer(totalCount)} Proven`
-                      : `${integer(provenCount)}/${integer(totalCount)} Failed`
-                  }
-                />
+                <StatusBadge value={summary.value} tone={summary.tone} label={summary.label} />
                 <span>
                   <span className="muted">Policy</span> <code>{data.policy_version}</code>
                 </span>
                 <span>
                   <span className="muted">Fingerprint</span>{' '}
-                  <code title={data.policy_fingerprint}>
-                    {shortFingerprint(data.policy_fingerprint)}
-                  </code>
+                  <FingerprintDisclosure
+                    value={data.policy_fingerprint}
+                    label="Proof policy fingerprint"
+                  />
                 </span>
                 <span>
                   <span className="muted">Commit</span>{' '}
-                  <code title={data.git_sha}>{data.git_sha.slice(0, 8)}</code>{' '}
+                  <FingerprintDisclosure
+                    value={data.git_sha}
+                    shortLength={8}
+                    label="Proof git commit"
+                  />{' '}
                   <span className={data.git_dirty ? 'dirty' : 'muted'}>
                     {data.git_dirty ? 'dirty' : 'clean'}
                   </span>

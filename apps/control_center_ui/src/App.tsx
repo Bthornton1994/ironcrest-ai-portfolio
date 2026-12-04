@@ -1,12 +1,17 @@
 import { useCallback, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { api } from './api/client'
-import { DEFAULT_OPERATORS, type OperatorInfo, type OperatorSession } from './api/types'
+import {
+  DEFAULT_OPERATORS,
+  type OperatorInfo,
+  type OperatorSession,
+  type SessionVerificationState,
+} from './api/types'
 import { ApprovalsView } from './ApprovalsView'
 import { AuditView } from './AuditView'
 import { ExecutionsView } from './ExecutionsView'
 import { OverviewView } from './OverviewView'
 import { ProofsView } from './ProofsView'
-import { StatusBadge, integer, readable, shortFingerprint } from './ui'
+import { FingerprintDisclosure, StatusBadge, proofStatusSummary, readable } from './ui'
 import { useQuery } from './useQuery'
 
 const tabs = [
@@ -19,13 +24,14 @@ const tabs = [
 
 export function App() {
   const [refreshKey, setRefreshKey] = useState(0)
-  const health = useQuery(api.health)
+  const health = useQuery(api.health, refreshKey)
   const overview = useQuery(api.overview, refreshKey)
-  const proof = useQuery(api.controlProof)
+  const proof = useQuery(api.controlProof, refreshKey)
 
   const [active, setActive] = useState(0)
   const [openedTabs, setOpenedTabs] = useState<Record<string, boolean>>({ overview: true })
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const credentialInputRef = useRef<HTMLInputElement | null>(null)
 
   const operators: readonly OperatorInfo[] =
     overview.state === 'ready' && overview.data.operators.length > 0
@@ -35,10 +41,22 @@ export function App() {
   const [selectedOperatorId, setSelectedOperatorId] = useState(DEFAULT_OPERATORS[0].operator_id)
   const [credentialInput, setCredentialInput] = useState('')
   const [session, setSession] = useState<OperatorSession | null>(null)
-  const [sessionError, setSessionError] = useState('')
+  const [sessionStatus, setSessionStatus] = useState<SessionVerificationState>('unverified')
+  const [sessionError, setSessionError] = useState<{ text: string; seq: number } | null>(null)
 
   const bumpRefresh = useCallback(() => {
     setRefreshKey((current) => current + 1)
+  }, [])
+
+  const handleManualRefresh = useCallback(() => {
+    setRefreshKey((current) => current + 1)
+    if (health.state === 'error') health.retry()
+    if (overview.state === 'error') overview.retry()
+    if (proof.state === 'error') proof.retry()
+  }, [health, overview, proof])
+
+  const handleAuthResult = useCallback((state: 'verified' | 'rejected') => {
+    setSessionStatus(state)
   }, [])
 
   const overviewQuery = {
@@ -82,7 +100,11 @@ export function App() {
     event.preventDefault()
     const trimmed = credentialInput.trim()
     if (!trimmed) {
-      setSessionError('Enter an operator credential to activate the session.')
+      setSessionError((current) => ({
+        text: 'Enter an operator credential to activate the session.',
+        seq: (current?.seq ?? 0) + 1,
+      }))
+      credentialInputRef.current?.focus()
       return
     }
     const chosen =
@@ -93,14 +115,18 @@ export function App() {
       role: chosen.role,
       clubId: chosen.club_id,
     })
+    setSessionStatus('unverified')
     setCredentialInput('')
-    setSessionError('')
+    setSessionError(null)
   }
 
   function handleClearSession() {
+    if (session === null) return
     setSession(null)
+    setSessionStatus('unverified')
     setCredentialInput('')
-    setSessionError('')
+    setSessionError(null)
+    credentialInputRef.current?.focus()
   }
 
   const policyVersion =
@@ -117,29 +143,48 @@ export function App() {
         : null
   const policyLoading = overview.state === 'loading' || health.state === 'loading'
 
-  const proofBadge =
-    proof.state === 'ready' ? (
-      <StatusBadge
-        value={proof.data.proven ? 'proven' : 'failed'}
-        label={
-          proof.data.proven
-            ? `${integer(proof.data.probes.filter((p) => p.proven).length)}/${integer(proof.data.probes.length)} Proven`
-            : `${integer(proof.data.probes.filter((p) => p.proven).length)}/${integer(proof.data.probes.length)} Failed`
-        }
-      />
-    ) : proof.state === 'loading' ? (
-      <span className="muted">Loading…</span>
+  const proofSummary =
+    proof.state === 'ready' ? proofStatusSummary(proof.data.proven, proof.data.probes) : null
+
+  const proofBadge = proofSummary ? (
+    <StatusBadge value={proofSummary.value} tone={proofSummary.tone} label={proofSummary.label} />
+  ) : proof.state === 'loading' ? (
+    <span className="muted">Loading…</span>
+  ) : (
+    <StatusBadge value="unavailable" label="Unavailable" />
+  )
+
+  const sessionBadge =
+    sessionStatus === 'verified' ? (
+      <StatusBadge value="ok" label="Verified" />
+    ) : sessionStatus === 'rejected' ? (
+      <StatusBadge value="refused" label="Credential rejected" />
     ) : (
-      <StatusBadge value="unavailable" label="Unavailable" />
+      <StatusBadge value="unverified" tone="neutral" label="Credential set (unverified)" />
     )
 
   const panels = [
-    <OverviewView overview={overviewQuery} session={session} onMutated={bumpRefresh} />,
+    <OverviewView
+      overview={overviewQuery}
+      session={session}
+      onMutated={bumpRefresh}
+      onAuthResult={handleAuthResult}
+    />,
     openedTabs.approvals && (
-      <ApprovalsView session={session} refreshKey={refreshKey} onMutated={bumpRefresh} />
+      <ApprovalsView
+        session={session}
+        refreshKey={refreshKey}
+        onMutated={bumpRefresh}
+        onAuthResult={handleAuthResult}
+      />
     ),
     openedTabs.executions && (
-      <ExecutionsView session={session} refreshKey={refreshKey} onMutated={bumpRefresh} />
+      <ExecutionsView
+        session={session}
+        refreshKey={refreshKey}
+        onMutated={bumpRefresh}
+        onAuthResult={handleAuthResult}
+      />
     ),
     openedTabs.audit && <AuditView refreshKey={refreshKey} />,
     <ProofsView proof={proof} />,
@@ -154,7 +199,7 @@ export function App() {
           {policyVersion && policyFingerprint ? (
             <span className="provenance-item">
               <span className="muted">Policy</span> <code>{policyVersion}</code>{' '}
-              <code title={policyFingerprint}>{shortFingerprint(policyFingerprint)}</code>
+              <FingerprintDisclosure value={policyFingerprint} label="Policy fingerprint" />
             </span>
           ) : (
             <span className="muted">
@@ -198,25 +243,38 @@ export function App() {
             <label className="field">
               Credential
               <input
+                ref={credentialInputRef}
                 type="password"
                 autoComplete="off"
                 value={credentialInput}
-                onChange={(event) => setCredentialInput(event.currentTarget.value)}
+                aria-invalid={sessionError !== null || sessionStatus === 'rejected'}
+                aria-describedby={sessionError ? 'session-error' : undefined}
+                onChange={(event) => {
+                  setCredentialInput(event.currentTarget.value)
+                  if (sessionError) setSessionError(null)
+                }}
               />
             </label>
             <button type="submit" className="primary">
               Activate Session
             </button>
-            <button type="button" onClick={handleClearSession} disabled={session === null}>
+            <button
+              type="button"
+              aria-disabled={session === null}
+              onClick={handleClearSession}
+            >
               Clear Session
+            </button>
+            <button type="button" className="refresh-btn" onClick={handleManualRefresh}>
+              Refresh
             </button>
           </form>
           <div className="session-meta">
             <span role="status">
               {session ? (
                 <>
-                  <StatusBadge value="ok" label="Active" />{' '}
-                  <code>{session.operatorId}</code> · {readable(session.role)} · {session.clubId}
+                  {sessionBadge} <code>{session.operatorId}</code> · {readable(session.role)} ·{' '}
+                  {session.clubId}
                 </>
               ) : (
                 <span className="muted">No active operator session</span>
@@ -225,8 +283,8 @@ export function App() {
             <span className="muted">In memory only</span>
           </div>
           {sessionError && (
-            <p className="notice error" role="alert">
-              {sessionError}
+            <p key={sessionError.seq} id="session-error" className="notice error" role="alert">
+              {sessionError.text}
             </p>
           )}
         </section>

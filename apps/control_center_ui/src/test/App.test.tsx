@@ -80,6 +80,7 @@ describe('Agent Control Center UI', () => {
     const switches = screen.getByRole('table', { name: 'Kill switches' })
     expect(within(switches).getAllByRole('row')).toHaveLength(5)
     expect(within(switches).getByRole('row', { name: /westside.*Engaged/ })).toBeVisible()
+    expect(within(switches).getByRole('row', { name: /downtown.*Not engaged/ })).toBeVisible()
 
     const budgets = screen.getByRole('table', { name: 'Budgets' })
     expect(within(budgets).getAllByRole('row')).toHaveLength(5)
@@ -130,11 +131,14 @@ describe('Agent Control Center UI', () => {
     expect(within(sessionBar).getByRole('alert')).toHaveTextContent(
       'Enter an operator credential to activate the session.',
     )
+    expect(credInput).toHaveAttribute('aria-invalid', 'true')
+    expect(credInput).toHaveAttribute('aria-describedby', 'session-error')
+    expect(credInput).toHaveFocus()
 
     const secret = 'icop_in_memory_only_secret'
     await activateOperator(user, 'operator:compliance-lead', secret)
     expect(within(sessionBar).getByRole('status')).toHaveTextContent(
-      'Active operator:compliance-lead · corporate compliance · downtown',
+      'Credential set (unverified) operator:compliance-lead · corporate compliance · downtown',
     )
     expect(credInput).toHaveValue('')
     expect(window.localStorage.length).toBe(0)
@@ -144,6 +148,7 @@ describe('Agent Control Center UI', () => {
 
     await user.click(within(sessionBar).getByRole('button', { name: 'Clear Session' }))
     expect(within(sessionBar).getByRole('status')).toHaveTextContent('No active operator session')
+    expect(credInput).toHaveFocus()
   })
 
   it('toggles kill switches and updates budget caps with operator headers and preserves form state on 403', async () => {
@@ -169,7 +174,7 @@ describe('Agent Control Center UI', () => {
     render(<App />)
     await screen.findByRole('table', { name: 'Kill switches' })
 
-    const ksReason = screen.getByLabelText('Reason for downtown kill switch')
+    const ksReason = screen.getByLabelText('Reason (required) for downtown kill switch')
     await user.type(ksReason, 'Emergency stop')
     await user.click(screen.getByRole('button', { name: 'Engage downtown kill switch' }))
     expect(screen.getByRole('alert')).toHaveTextContent('Activate an operator session')
@@ -186,6 +191,7 @@ describe('Agent Control Center UI', () => {
     await user.click(screen.getByRole('button', { name: 'Engage downtown kill switch' }))
     expect(await screen.findByText('Kill switch downtown engaged.')).toBeVisible()
     expect(ksReason).toHaveValue('')
+    expect(screen.getByRole('region', { name: 'Operator session' })).toHaveTextContent('Verified')
 
     const ksCall = fetchMock.mock.calls.find(([path]) => path === '/api/v1/kill-switches/downtown')
     expect(ksCall?.[1]?.headers).toEqual({
@@ -195,11 +201,14 @@ describe('Agent Control Center UI', () => {
     })
 
     await activateOperator(user, 'operator:compliance-lead', 'icop_comp_secret')
-    const capInput = screen.getByLabelText('Cap USD for downtown budget')
+    const capInput = screen.getByLabelText('Cap (USD) for downtown budget')
     await user.clear(capInput)
     await user.type(capInput, '15.00')
-    await user.type(screen.getByLabelText('Reason for downtown budget cap'), 'Quarterly increase')
-    await user.click(screen.getByRole('button', { name: 'Update downtown budget cap' }))
+    await user.type(
+      screen.getByLabelText('Reason (required) for downtown budget cap'),
+      'Quarterly increase',
+    )
+    await user.click(screen.getByRole('button', { name: 'Update cap for downtown budget' }))
     expect(await screen.findByText('Budget cap for downtown updated to $15.00.')).toBeVisible()
     const budgetCall = fetchMock.mock.calls.find(([path]) => path === '/api/v1/budgets/downtown')
     expect(budgetCall?.[1]?.body).toBe(JSON.stringify({ cap_usd: 15, reason: 'Quarterly increase' }))
@@ -225,7 +234,10 @@ describe('Agent Control Center UI', () => {
 
     await user.click(screen.getByRole('button', { name: 'Send External Email' }))
     await user.click(screen.getByRole('button', { name: 'Submit request' }))
-    expect(await within(outcomePanel).findByText('external_email_forbidden')).toBeVisible()
+    const emailOutcomePanel = await screen.findByRole('region', {
+      name: 'Simulated Request Outcome',
+    })
+    expect(within(emailOutcomePanel).getByText('external_email_forbidden')).toBeVisible()
 
     await user.click(screen.getByRole('button', { name: 'Rate Card Export' }))
     expect(screen.getByLabelText('Tool')).toHaveValue('export_vendor_rate_card')
@@ -233,13 +245,21 @@ describe('Agent Control Center UI', () => {
 
     await user.click(screen.getByRole('button', { name: 'P1 Urgent Work Order' }))
     await user.click(screen.getByRole('button', { name: 'Submit request' }))
-    expect(await within(outcomePanel).findByText(pendingApproval.approval_id)).toBeVisible()
+    const workOrderOutcomePanel = await screen.findByRole('region', {
+      name: 'Simulated Request Outcome',
+    })
+    expect(within(workOrderOutcomePanel).getByText(pendingApproval.approval_id)).toBeVisible()
 
     const argsField = screen.getByLabelText('Arguments (JSON)')
     await user.clear(argsField)
     await user.type(argsField, '{{not valid json')
     await user.click(screen.getByRole('button', { name: 'Submit request' }))
     expect(screen.getByRole('alert')).toHaveTextContent('Arguments must be a valid JSON object.')
+    expect(argsField).toHaveAttribute('aria-invalid', 'true')
+    expect(argsField).toHaveFocus()
+    expect(
+      screen.queryByRole('region', { name: 'Simulated Request Outcome' }),
+    ).not.toBeInTheDocument()
     expect(fetchMock.mock.calls.filter(([path]) => path === '/api/v1/requests/submit')).toHaveLength(3)
   })
 
@@ -270,23 +290,25 @@ describe('Agent Control Center UI', () => {
     expect(within(table).getAllByRole('row')).toHaveLength(4)
 
     await user.type(
-      screen.getByLabelText(`Decision reason for ${pendingApproval.approval_id}`),
+      screen.getByLabelText(`Reason (required) for ${pendingApproval.approval_id}`),
       'Verified urgent belt slip',
     )
     await user.click(screen.getByRole('button', { name: `Approve ${pendingApproval.approval_id}` }))
     expect(await screen.findByText(`Approval ${pendingApproval.approval_id} approved.`)).toBeVisible()
+    expect(screen.getByRole('heading', { level: 2, name: 'Approvals' })).toHaveFocus()
 
     await user.type(
-      screen.getByLabelText(`Decision reason for ${pendingApproval.approval_id}`),
+      screen.getByLabelText(`Reason (required) for ${pendingApproval.approval_id}`),
       'Duplicate ticket',
     )
     await user.click(screen.getByRole('button', { name: `Deny ${pendingApproval.approval_id}` }))
     expect(await screen.findByText(`Approval ${pendingApproval.approval_id} denied.`)).toBeVisible()
 
     await user.click(
-      screen.getByRole('button', { name: `Execute approved ${approvedApproval.approval_id}` }),
+      screen.getByRole('button', { name: `Execute Approved ${approvedApproval.approval_id}` }),
     )
     const outcome = await screen.findByRole('region', { name: 'Approval Execution Outcome' })
+    expect(within(outcome).getByRole('heading', { level: 3, name: 'Approval Execution Outcome' })).toBeVisible()
     expect(within(outcome).getByText('written_once')).toBeVisible()
     expect(within(outcome).getByText(/WO-0001/)).toBeVisible()
 
@@ -339,21 +361,28 @@ describe('Agent Control Center UI', () => {
     const table = await screen.findByRole('table', { name: 'Executions' })
     expect(within(table).getByText('WO-0001')).toBeVisible()
 
-    const unknownReason = screen.getByLabelText(`Action reason for ${unknownExecution.execution_id}`)
+    const unknownReason = screen.getByLabelText(`Reason (required) for ${unknownExecution.execution_id}`)
     await user.type(unknownReason, 'Verified back office')
+    const overviewCallsBeforeConflict = fetchMock.mock.calls.filter(
+      ([path]) => path === '/api/v1/overview',
+    ).length
     await user.click(screen.getByRole('button', { name: `Reconcile ${unknownExecution.execution_id}` }))
     expect(await screen.findByRole('alert')).toHaveTextContent(
       SAFE_ERROR_MESSAGES.write_may_be_in_flight,
     )
     expect(unknownReason).toHaveValue('Verified back office')
+    expect(
+      fetchMock.mock.calls.filter(([path]) => path === '/api/v1/overview').length,
+    ).toBeGreaterThan(overviewCallsBeforeConflict)
 
     reconcileConflict = false
     await user.click(screen.getByRole('button', { name: `Reconcile ${unknownExecution.execution_id}` }))
     const outcome = await screen.findByRole('region', { name: 'Execution Action Outcome' })
+    expect(within(outcome).getByRole('heading', { level: 3, name: 'Execution Action Outcome' })).toBeVisible()
     expect(within(outcome).getByText('written_once')).toBeVisible()
 
     await user.type(
-      screen.getByLabelText(`Action reason for ${deadLetterExecution.execution_id}`),
+      screen.getByLabelText(`Reason (required) for ${deadLetterExecution.execution_id}`),
       'Upstream recovered',
     )
     await user.click(screen.getByRole('button', { name: `Replay ${deadLetterExecution.execution_id}` }))
@@ -554,12 +583,15 @@ describe('Agent Control Center UI', () => {
     const budgets = await screen.findByRole('table', { name: 'Budgets' })
     const downtownRow = within(budgets).getByRole('row', { name: /downtown/ })
     expect(within(downtownRow).getByText('$0.001')).toBeVisible()
-    expect(within(budgets).getByLabelText('Cap USD for downtown budget')).toHaveValue(0.001)
-    expect(within(budgets).getByLabelText('Cap USD for harbor budget')).toHaveValue(0.000001)
+    expect(within(budgets).getByLabelText('Cap (USD) for downtown budget')).toHaveValue(0.001)
+    expect(within(budgets).getByLabelText('Cap (USD) for harbor budget')).toHaveValue(0.000001)
 
     await activateOperator(user, 'operator:compliance-lead', 'icop_comp_secret')
-    await user.type(screen.getByLabelText('Reason for downtown budget cap'), 'Keep sub-cent cap')
-    await user.click(screen.getByRole('button', { name: 'Update downtown budget cap' }))
+    await user.type(
+      screen.getByLabelText('Reason (required) for downtown budget cap'),
+      'Keep sub-cent cap',
+    )
+    await user.click(screen.getByRole('button', { name: 'Update cap for downtown budget' }))
 
     expect(await screen.findByText('Budget cap for downtown updated to $0.001.')).toBeVisible()
     const budgetCall = fetchMock.mock.calls.find(([path]) => path === '/api/v1/budgets/downtown')
@@ -616,7 +648,7 @@ describe('Agent Control Center UI', () => {
     expect(await within(panel).findByText(pageTwoItem.approval_id)).toBeVisible()
 
     await user.type(
-      within(panel).getByLabelText(`Decision reason for ${pageTwoItem.approval_id}`),
+      within(panel).getByLabelText(`Reason (required) for ${pageTwoItem.approval_id}`),
       'Last item approved',
     )
     await user.click(within(panel).getByRole('button', { name: `Approve ${pageTwoItem.approval_id}` }))
@@ -676,7 +708,7 @@ describe('Agent Control Center UI', () => {
     expect(await within(panel).findByText(pageTwoExec.execution_id)).toBeVisible()
 
     await user.type(
-      within(panel).getByLabelText(`Action reason for ${pageTwoExec.execution_id}`),
+      within(panel).getByLabelText(`Reason (required) for ${pageTwoExec.execution_id}`),
       'Replay last page item',
     )
     await user.click(within(panel).getByRole('button', { name: `Replay ${pageTwoExec.execution_id}` }))
@@ -708,12 +740,15 @@ describe('Agent Control Center UI', () => {
     await screen.findByRole('table', { name: 'Kill switches' })
 
     await activateOperator(user, 'operator:gm-downtown', leakedSecret)
-    await user.type(screen.getByLabelText('Reason for downtown kill switch'), 'Drill')
+    await user.type(screen.getByLabelText('Reason (required) for downtown kill switch'), 'Drill')
     await user.click(screen.getByRole('button', { name: 'Engage downtown kill switch' }))
 
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent(SAFE_ERROR_MESSAGES.operator_authentication_failed)
     expect(alert.textContent?.toLowerCase()).not.toContain(leakedSecret.toLowerCase())
+    expect(screen.getByRole('region', { name: 'Operator session' })).toHaveTextContent(
+      'Credential rejected',
+    )
 
     await user.click(tab('Approvals'))
     const approvalsPanel = screen.getByRole('tabpanel', { name: 'Approvals' })
@@ -771,5 +806,198 @@ describe('Agent Control Center UI', () => {
     expect(within(auditPanel).getByRole('alert').textContent?.toLowerCase()).not.toContain(
       racedSecret.toLowerCase(),
     )
+  })
+
+  it('displays failed probe count as total minus proven (1/14 Failed) and exposes full fingerprints via disclosure', async () => {
+    const oneFailedProof = {
+      ...proofFixture,
+      proven: false,
+      probes: proofFixture.probes.map((probe, idx) =>
+        idx === 0
+          ? { ...probe, proven: false, checks: [{ check: 'failed check', ok: false }] }
+          : probe,
+      ),
+    }
+    mockApi((url) => {
+      if (url.pathname === '/api/v1/control-proof') return json(oneFailedProof)
+    })
+    const user = userEvent.setup()
+    render(<App />)
+
+    const header = screen.getByRole('banner')
+    expect(await within(header).findByText('1/14 Failed')).toBeVisible()
+    expect(within(header).queryByText('13/14 Failed')).not.toBeInTheDocument()
+
+    await user.click(within(header).getByText(POLICY_FINGERPRINT.slice(0, 12)))
+    expect(within(header).getByText(POLICY_FINGERPRINT)).toBeVisible()
+
+    await user.click(tab('Proofs'))
+    const panel = screen.getByRole('tabpanel', { name: 'Proofs' })
+    expect(await within(panel).findByText('1/14 Failed')).toBeVisible()
+    await user.click(within(panel).getByText(POLICY_FINGERPRINT.slice(0, 12)))
+    expect(within(panel).getByText(POLICY_FINGERPRINT)).toBeVisible()
+  })
+
+  it('keeps separate action and list status regions so prior actions do not silence list counts', async () => {
+    mockApi((url, init) => {
+      if (url.pathname === `/api/v1/approvals/${pendingApproval.approval_id}/approve` && init?.method === 'POST') {
+        return json({ synthetic: true, approval: { ...pendingApproval, status: 'approved' } })
+      }
+      if (url.pathname === '/api/v1/approvals') {
+        if (url.searchParams.get('status') === 'denied') {
+          return json(approvalsResponse([deniedApproval]))
+        }
+        return json(approvalsResponse())
+      }
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await activateOperator(user)
+    await user.click(tab('Approvals'))
+
+    const panel = screen.getByRole('tabpanel', { name: 'Approvals' })
+    await within(panel).findByRole('table', { name: 'Approvals' })
+    await user.type(
+      within(panel).getByLabelText(`Reason (required) for ${pendingApproval.approval_id}`),
+      'Approved cleanly',
+    )
+    await user.click(within(panel).getByRole('button', { name: `Approve ${pendingApproval.approval_id}` }))
+
+    expect(await within(panel).findByText(`Approval ${pendingApproval.approval_id} approved.`)).toBeVisible()
+    const statuses = within(panel).getAllByRole('status')
+    expect(statuses).toHaveLength(2)
+    expect(statuses[0]).toHaveTextContent(`Approval ${pendingApproval.approval_id} approved.`)
+    expect(statuses[1]).toHaveTextContent('3 approvals')
+  })
+
+  it('keeps pagination controls mounted and preserves focus on Next while the next page loads', async () => {
+    let resolvePageTwo!: (response: Response) => void
+    const deferredPageTwo = new Promise<Response>((resolve) => {
+      resolvePageTwo = resolve
+    })
+    mockApi((url) => {
+      if (url.pathname !== '/api/v1/audit') return
+      const offset = Number(url.searchParams.get('offset') ?? '0')
+      if (offset >= 25) return deferredPageTwo
+      return json(auditResponse(auditEntries, { total: 30, limit: 25, offset: 0 }))
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(tab('Audit'))
+
+    const panel = screen.getByRole('tabpanel', { name: 'Audit' })
+    expect(await within(panel).findByText('1–25 of 30 audit entries')).toBeVisible()
+    const nextButton = within(panel).getByRole('button', { name: 'Next' })
+    nextButton.focus()
+    await user.click(nextButton)
+
+    // Pager stays mounted during load and Next keeps focus with aria-disabled="true"
+    expect(within(panel).getByRole('button', { name: 'Next' })).toBe(nextButton)
+    expect(nextButton).toHaveFocus()
+    expect(nextButton).toHaveAttribute('aria-disabled', 'true')
+    expect(within(panel).getByRole('status')).toHaveTextContent('Loading audit log…')
+
+    await act(async () => {
+      resolvePageTwo(json(auditResponse([auditEntries[0]], { total: 30, limit: 25, offset: 25 })))
+    })
+    expect(await within(panel).findByText('26–30 of 30 audit entries')).toBeVisible()
+    expect(nextButton).toHaveFocus()
+  })
+
+  it('clears stale outcomes when a subsequent action fails and refreshes on Refresh button or 409 conflict', async () => {
+    let execCount = 0
+    const fetchMock = mockApi((url, init) => {
+      if (url.pathname === `/api/v1/approvals/${approvedApproval.approval_id}/execute` && init?.method === 'POST') {
+        execCount += 1
+        if (execCount === 1) return json({ synthetic: true, outcome: executedOutcome })
+        return envelope('approval_approved', 'Already approved.', 409)
+      }
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await activateOperator(user, 'operator:gm-downtown', 'icop_keep_session')
+    await user.click(tab('Approvals'))
+
+    const panel = screen.getByRole('tabpanel', { name: 'Approvals' })
+    await within(panel).findByRole('table', { name: 'Approvals' })
+
+    const execBtn = within(panel).getByRole('button', {
+      name: `Execute Approved ${approvedApproval.approval_id}`,
+    })
+    await user.click(execBtn)
+    expect(await within(panel).findByRole('region', { name: 'Approval Execution Outcome' })).toBeVisible()
+
+    const callsBefore409 = fetchMock.mock.calls.filter(([path]) => path === '/api/v1/overview').length
+    await user.click(execBtn)
+    expect(await within(panel).findByRole('alert')).toHaveTextContent(
+      SAFE_ERROR_MESSAGES.approval_approved,
+    )
+    expect(
+      within(panel).queryByRole('region', { name: 'Approval Execution Outcome' }),
+    ).not.toBeInTheDocument()
+    expect(
+      fetchMock.mock.calls.filter(([path]) => path === '/api/v1/overview').length,
+    ).toBeGreaterThan(callsBefore409)
+
+    // Manual Refresh reloads data without clearing the in-memory session
+    const callsBeforeManual = fetchMock.mock.calls.filter(
+      ([path]) => path === '/api/v1/overview',
+    ).length
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(
+      fetchMock.mock.calls.filter(([path]) => path === '/api/v1/overview').length,
+    ).toBeGreaterThan(callsBeforeManual)
+    expect(screen.getByRole('region', { name: 'Operator session' })).toHaveTextContent(
+      'operator:gm-downtown',
+    )
+  })
+
+  it('clears the saved budget cap draft after a successful save so refreshed server values are not overwritten', async () => {
+    let serverCapMicro = 10_000_000
+    const fetchMock = mockApi((url, init) => {
+      if (url.pathname === '/api/v1/overview') {
+        return json({
+          ...overviewFixture,
+          budgets: overviewFixture.budgets.map((item) =>
+            item.scope === 'downtown' ? { ...item, cap_micro_usd: serverCapMicro } : item,
+          ),
+        })
+      }
+      if (url.pathname === '/api/v1/budgets/downtown' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { cap_usd: number }
+        const savedMicro = Math.round(body.cap_usd * 1_000_000)
+        // Simulate another compliance change raising the cap on the next refresh
+        serverCapMicro = savedMicro === 15_000_000 ? 20_000_000 : savedMicro
+        return json({
+          synthetic: true,
+          budget: { ...overviewFixture.budgets[1], cap_micro_usd: savedMicro },
+        })
+      }
+    })
+
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByRole('table', { name: 'Budgets' })
+    await activateOperator(user, 'operator:compliance-lead', 'icop_comp_secret')
+
+    const capInput = screen.getByLabelText('Cap (USD) for downtown budget')
+    await user.clear(capInput)
+    await user.type(capInput, '15.00')
+    await user.type(screen.getByLabelText('Reason (required) for downtown budget cap'), 'First save')
+    await user.click(screen.getByRole('button', { name: 'Update cap for downtown budget' }))
+
+    expect(await screen.findByText('Budget cap for downtown updated to $15.00.')).toBeVisible()
+    // After refresh, input reflects the new server value (20.00), not stale 15.00 draft
+    expect(await screen.findByDisplayValue('20.00')).toBe(capInput)
+
+    await user.type(screen.getByLabelText('Reason (required) for downtown budget cap'), 'Second save')
+    await user.click(screen.getByRole('button', { name: 'Update cap for downtown budget' }))
+    expect(await screen.findByText('Budget cap for downtown updated to $20.00.')).toBeVisible()
+
+    const budgetCalls = fetchMock.mock.calls.filter(([path]) => path === '/api/v1/budgets/downtown')
+    expect(JSON.parse(String(budgetCalls.at(-1)?.[1]?.body))).toEqual({
+      cap_usd: 20,
+      reason: 'Second save',
+    })
   })
 })

@@ -19,9 +19,13 @@ const session = {
 
 describe('Control Center API client', () => {
   it.each([
+    [400, 'bad_request'],
     [401, 'operator_authentication_failed'],
     [403, 'operator_not_authorized'],
     [404, 'approval_not_found'],
+    [404, 'not_found'],
+    [405, 'method_not_allowed'],
+    [409, 'approval_approved'],
     [409, 'write_may_be_in_flight'],
     [422, 'invalid_arguments'],
     [503, 'proof_unavailable'],
