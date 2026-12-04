@@ -438,9 +438,20 @@ def test_cli_json_empty_result_and_refusals(capsys: pytest.CaptureFixture[str]) 
 # ---------------------------------------------------------------------------- quoted answers
 
 
+# Written out, not taken from the model: this is what a caller reading the JSON relies on.
+MATCHING = {
+    "basis": "recognized_keywords_only",
+    "other_question_words": "ignored",
+    "coverage_counted_over": "all_readable_versions_of_one_sop",
+    "coverage_rule_calibrated": False,
+    "quote_answers_question": "not_assessed",
+}
+
+
 def outcome(answer: Answer) -> tuple[str, str | None, list[str]]:
     """The outcome, its reason and the versions named. Checks what must hold for every answer."""
     assert (answer.outcome == "supported") == (answer.reason is None) == (answer.quote is not None)
+    assert answer.matching.model_dump() == MATCHING
     if answer.quote is not None:
         assert answer.quote.status == "active" and answer.quote.text and answer.candidates == ()
         return answer.outcome, answer.reason, [answer.quote.doc_id]
@@ -465,7 +476,7 @@ def test_supported_quotes_the_whole_active_body_with_its_citation(
     assert outcome(answer) == ("supported", None, [doc_id])
     assert answer.model_dump() == {
         "outcome": "supported", "reason": None, "candidates": (), "recognized_terms": terms,
-        "terms_only_in_superseded": (), "synthetic": True, "identity": "simulated",
+        "terms_only_in_superseded": (), "matching": MATCHING, "synthetic": True, "identity": "simulated",
         "quote": {
             "doc_id": doc_id, "family_id": source.family_id, "version": source.version, "status": "active",
             "superseded_by": None, "title": source.title, "text": source.body,
@@ -698,6 +709,33 @@ def test_cli_ask_outcomes(
     assert all(text in out for text in shown) and not any(text in out for text in hidden)
     assert main(["ask", question, "--json", *STAFF_ARGS]) == 0
     assert json.loads(capsys.readouterr().out) == ask(STAFF, question).model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    ("question", "doc_id", "terms", "only_in_superseded"),
+    [
+        # Off topic: staff may not read the vendor SOP, so only "treadmill" is counted.
+        ("What is the vendor rate for treadmill repair visits?", "SOP-TREAD-v2", ["treadmill"], []),
+        ("tension test on a frayed cable", "SOP-CABLE-v2", ["cable", "frayed", "tension", "test"], ["tension", "test"]),
+    ],
+    ids=["off_topic", "superseded_only_terms"],
+)
+def test_cli_ask_json_qualifies_supported_without_revealing_restricted_sops(
+    question: str, doc_id: str, terms: list[str], only_in_superseded: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["ask", question, "--json", *STAFF_ARGS]) == 0
+    out = capsys.readouterr().out
+    answer = json.loads(out)
+    assert (answer["outcome"], answer["quote"]["doc_id"]) == ("supported", doc_id)
+    assert (answer["recognized_terms"], answer["terms_only_in_superseded"]) == (terms, only_in_superseded)
+    assert answer["matching"] == MATCHING
+    # Nothing from a restricted SOP, and the same output as if none existed.
+    restricted = [d for d in SOPS if not is_authorized(d, "club_staff")]
+    assert restricted
+    for text in (*RESTRICTED_CANARIES.values(), *(t for d in restricted for t in (d.doc_id, d.title, d.body))):
+        assert text not in out
+    readable = [d for d in SOPS if is_authorized(d, "club_staff")]
+    assert out.strip() == ask(STAFF, question, docs=readable).model_dump_json(indent=2)
 
 
 @pytest.mark.parametrize(

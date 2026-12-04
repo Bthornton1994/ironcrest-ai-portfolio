@@ -11,6 +11,8 @@ Every outcome is about keywords, not meaning:
   must be covered has not been calibrated against real questions.
 - ``conflicting`` means a tie between SOP families or several active versions of one. Contradictory
   wording in two documents is not detected.
+
+Every answer states the keyword limit as data, in ``matching``.
 """
 
 from __future__ import annotations
@@ -41,6 +43,19 @@ class Candidate(Strict):
     superseded_by: SopDocId | None  # as in ``Passage``
 
 
+class Matching(Strict):
+    """How to read any outcome, ``supported`` included. The same for every answer, so it reveals nothing
+    about the question or the catalog."""
+
+    basis: Literal["recognized_keywords_only"] = "recognized_keywords_only"
+    other_question_words: Literal["ignored"] = "ignored"
+    # Not only the quoted version: see ``Answer.terms_only_in_superseded``.
+    coverage_counted_over: Literal["all_readable_versions_of_one_sop"] = "all_readable_versions_of_one_sop"
+    coverage_rule_calibrated: Literal[False] = False
+    # The caller has to check that the quote answers the question.
+    quote_answers_question: Literal["not_assessed"] = "not_assessed"
+
+
 class Answer(Strict):
     outcome: Outcome
     reason: Reason | None  # None only when supported
@@ -49,6 +64,7 @@ class Answer(Strict):
     recognized_terms: tuple[str, ...]  # the only question words that were counted
     # Counted words that are keywords of a superseded version of the quoted SOP, but not of the quoted one.
     terms_only_in_superseded: tuple[str, ...]
+    matching: Matching = Matching()
     synthetic: Literal[True] = True
     identity: Literal["simulated"] = "simulated"
 
