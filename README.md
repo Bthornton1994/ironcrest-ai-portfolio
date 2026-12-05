@@ -216,13 +216,19 @@ uv run eval-lab document-assistant
 | Outcome | Means | Does not mean |
 | --- | --- | --- |
 | `quoted` | One SOP's keywords cover every counted question word | The SOP answers the question |
-| `ambiguous` | SOPs tie, or one SOP has several active versions | The SOPs contradict each other |
-| `insufficient` | Nothing is quoted: the counted keywords pick out no single SOP, or the text filters removed its whole body (the `reason` says which) | That no SOP covers the topic |
-| `outdated` | Only superseded versions match | |
+| `ambiguous` | SOPs tie, or the top SOP has several active versions (all are named) | The SOPs contradict each other |
+| `insufficient` | Nothing is quoted: no counted keyword, no single SOP covering every counted keyword, or the text filters removed the chosen SOP's whole body (the `reason` says which) | That no SOP covers the topic |
+| `outdated` | Of the best-matching SOP, only superseded versions match | That no other SOP matches: another SOP's active version may match fewer keywords, and it is not named |
 
 JSON answers carry `schema_version: 2`; version 1 said `supported` and `conflicting`.
 
-`eval-lab document-assistant` runs 20 labelled synthetic cases: off-topic questions, overlapping documents (ties, opposite instructions, several active or superseded versions) and access restrictions. Each case checks the expected outcome, that the answer equals the answer over only the documents the role may read, and that it names no document the role may not read. The two access checks reuse the assistant's own access helpers, so they catch a bypassed filter, not a change to the access rules; only the expected outcomes catch that. Five cases pin a known limit, where the expected outcome is wrong for a reader: an SOP is still `quoted` for a question it does not address (3 of 6 off-topic cases, and one pricing question), or while another SOP says the opposite. Four seeded defects (ignoring access, quoting on a tie, on partial coverage, or a superseded version) must each fail a named check on a case of their category. The report records the git SHA, dirty state and a hash of the cases and catalogs, and the command fails on a dirty tree unless `--allow-dirty` is passed. The cases and labels are written by hand, so the counts are regression checks, not accuracy estimates. [ADR-015](docs/decision-log.md) has the details.
+`eval-lab document-assistant` runs 21 labelled synthetic cases: off-topic questions, overlapping documents (ties, opposite instructions, several active or superseded versions) and access restrictions. Each case checks the expected outcome, that the answer equals the answer over only the documents the role may read, and that it names no document the role may not read. The two access checks reuse the assistant's own access helpers, so they catch a bypassed filter, not a change to the access rules; only the expected outcomes catch that. Five cases pin a known limit, where the expected outcome is wrong for a reader. In all five an SOP is still `quoted`:
+
+- for an off-topic question it does not address (3 of 6 off-topic cases);
+- for a pricing question it does not address (1 access case);
+- while another SOP says the opposite (1 overlapping case).
+
+Four seeded defects (ignoring access, quoting on a tie, on partial coverage, or a superseded version) must each fail a named check on a case of their category. The report records the git SHA, dirty state and a hash of the cases and catalogs, and the command fails on a dirty tree unless `--allow-dirty` is passed, and on an unknown commit always. The cases and labels are written by hand, so the counts are regression checks, not accuracy estimates. [ADR-015](docs/decision-log.md) has the details.
 
 ## Storage parity: SQLite now, Postgres + pgvector later
 

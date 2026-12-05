@@ -17,7 +17,10 @@ REASONS: dict[Reason, str] = {
     "nothing_left_to_quote": "the text filters removed the whole body of the matching SOP.",
     "top_score_tie": "different SOPs match equally well. Their wording was not compared.",
     "multiple_active_versions": "the matching SOP has several active versions. Their wording was not compared.",
-    "only_superseded_match": "no active version matches, so no procedure is quoted.",
+    "only_superseded_match": (
+        "only superseded versions of the best-matching SOP match, so no procedure is quoted. "
+        "Other SOPs that match fewer keywords are not named."
+    ),
 }
 
 

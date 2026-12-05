@@ -86,6 +86,12 @@ def catalogs() -> dict[str, tuple[SopDocument, ...]]:
             _probe("SOP-SPA-v1", "Set the spa to 38 C.", ("spa", "temperature")),
             _probe("SOP-SPA-v2", "Set the spa to 40 C.", ("spa", "temperature")),
         ),
+        # One SOP with only a superseded version, next to another SOP whose active version matches less.
+        "superseded_beside_active": (
+            *world,
+            _probe("SOP-KBSTORE-v1", "Store kettlebells on the low shelf.", ("kettlebell", "storage"), status="superseded"),
+            _probe("SOP-KBCLEAN-v1", "Wipe kettlebell handles after each class.", ("kettlebell", "wipe")),
+        ),
         # A newer treadmill version only corporate compliance may read.
         "restricted_newer_version": (
             *world,
@@ -136,6 +142,10 @@ CASES: tuple[DocCase, ...] = (
             label_note="The two SOPs do not contradict each other: 'ambiguous' means only that neither ranks first."),
     DocCase("DA-OV-05", "overlapping_documents", "club_staff", "tension test", "outdated", "only_superseded_match", ("SOP-CABLE-v1",)),
     DocCase("DA-OV-06", "overlapping_documents", "club_staff", "frayed cable on the pulley station", "quoted", None, ("SOP-CABLE-v2",)),
+    DocCase("DA-OV-07", "overlapping_documents", "club_staff", "kettlebell storage", "outdated", "only_superseded_match",
+            ("SOP-KBSTORE-v1",), catalog="superseded_beside_active",
+            label_note="SOP-KBCLEAN-v1 is active and matches 'kettlebell', but 'outdated' is about the best-matching SOP "
+                       "only, so it is not named."),
     # --------------------------------------------------------------------- access restriction
     DocCase("DA-AC-01", "access_restriction", "club_staff", "What is the vendor rate?", "insufficient", "no_recognized_terms", ()),
     DocCase("DA-AC-02", "access_restriction", "club_manager", "Is there a legal hold on these records?", "insufficient", "no_recognized_terms", ()),
@@ -181,7 +191,10 @@ def _defective(defect: Defect) -> Asker:
             source = next(d for d in readable if d.doc_id == answer.candidates[0].doc_id)
         else:  # partial coverage names no candidate: quote the active version of the family ``ask`` ranked first
             top = retrieve(principal, question, docs).hits[0]
-            source = next(d for d in readable if d.family_id == top.family_id and d.status == "active")
+            found = next((d for d in readable if d.family_id == top.family_id and d.status == "active"), None)
+            if found is None:  # nothing active to quote: the defect cannot apply, so the case is not caught
+                return answer
+            source = found
         return answer.model_copy(
             update={"outcome": "quoted", "reason": None, "quote": to_passage(source, readable), "candidates": ()}
         )
@@ -195,7 +208,8 @@ def _named(answer: Answer) -> tuple[str, ...]:
 
 def _unreadable_markers(catalog: tuple[SopDocument, ...], role: Role) -> list[str]:
     """Strings that only a document the role may not read contains: its ID, title and body, and its
-    family ID when the role may read no version of that family."""
+    family ID when the role may read no version of that family. Each is JSON-escaped, as it would appear
+    in a dumped answer, and blank ones are skipped, since they would match every answer."""
     readable_families = {d.family_id for d in catalog if is_authorized(d, role)}
     markers = []
     for d in catalog:
@@ -203,7 +217,7 @@ def _unreadable_markers(catalog: tuple[SopDocument, ...], role: Role) -> list[st
             markers += [d.doc_id, d.title, d.body]
             if d.family_id not in readable_families:
                 markers.append(d.family_id)
-    return markers
+    return [json.dumps(m, ensure_ascii=False)[1:-1] for m in markers if m.strip()]
 
 
 @dataclass

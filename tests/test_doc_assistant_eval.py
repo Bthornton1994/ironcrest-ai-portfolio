@@ -19,7 +19,7 @@ def test_every_case_passes_every_check_on_the_real_assistant() -> None:
     assert summary.passed, [(r.case_id, r.failed_checks, r.observed) for r in summary.results if not r.passed]
     assert summary.by_category() == {
         "off_topic": {"cases": 6, "passed": 6, "known_limit_cases": 3},
-        "overlapping_documents": {"cases": 6, "passed": 6, "known_limit_cases": 1},
+        "overlapping_documents": {"cases": 7, "passed": 7, "known_limit_cases": 1},
         "access_restriction": {"cases": 8, "passed": 8, "known_limit_cases": 1},
     }
 
@@ -129,6 +129,43 @@ def test_the_leak_check_also_catches_an_unreadable_title_but_not_a_shared_family
     assert "no_unreadable_document_named" in da.run_case(
         staff_only_hidden, da.catalogs()["world"], with_term("SOP-VENDOR")
     ).failed_checks
+
+
+def test_outdated_beside_an_active_sop_names_only_the_best_match() -> None:
+    case = next(c for c in da.CASES if c.case_id == "DA-OV-07")
+    catalog = da.catalogs()[case.catalog]
+    active = next(d for d in catalog if d.doc_id == "SOP-KBCLEAN-v1")
+    assert active.status == "active" and "kettlebell" in active.keywords  # an active SOP does match
+    result = da.run_case(case, catalog)
+    assert result.passed and result.observed == {
+        "outcome": "outdated", "reason": "only_superseded_match", "docs": ["SOP-KBSTORE-v1"],
+    }
+    assert case.label_note and not case.known_limit
+
+
+def test_leak_markers_are_json_escaped_and_blank_ones_are_skipped() -> None:
+    hidden = da._probe(
+        "SOP-HIDE-v1", 'Say "stop"\\now\nthen ok', ("hide",), title="  ", allowed_roles=("corporate_compliance",)
+    )
+    markers = da._unreadable_markers((hidden,), "club_staff")
+    assert "  " not in markers  # a blank title would match every answer
+    shown = da.Answer(
+        outcome="insufficient", reason="no_recognized_terms", quote=None, candidates=(),
+        recognized_terms=(hidden.body,), terms_only_in_superseded=(),
+    ).model_dump_json()
+    assert any(m in shown for m in markers)  # the escaped body is found in the dumped JSON
+    assert hidden.body not in shown  # the raw body is not, which is why markers are escaped
+
+
+def test_the_partial_coverage_defect_reports_a_miss_instead_of_raising_when_nothing_is_active() -> None:
+    docs = (
+        da._probe("SOP-OLDA-v1", "Old.", ("alpha", "beta"), status="superseded"),
+        da._probe("SOP-ONEB-v1", "B.", ("gamma",)),
+    )
+    real = da.ask(Principal(role="club_staff", club_id="downtown"), "alpha beta gamma", docs=docs)
+    assert (real.outcome, real.reason) == ("insufficient", "partial_coverage")
+    broken = da._defective("quote_partial_coverage")(Principal(role="club_staff", club_id="downtown"), "alpha beta gamma", docs)
+    assert broken == real
 
 
 def test_report_is_labelled_synthetic_and_states_its_limits() -> None:

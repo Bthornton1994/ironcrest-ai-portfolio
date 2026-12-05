@@ -574,6 +574,14 @@ def test_outdated_invents_no_replacement(others: list[SopDocument]) -> None:
     assert answer.candidates[0].superseded_by is None
 
 
+def test_outdated_names_only_the_best_matching_sop_even_if_another_has_an_active_match() -> None:
+    # SOP-ACT-v1 is active and matches "probe", but SOP-OLD covers more keywords and has no active version.
+    docs = [make("SOP-OLD-v1", status="superseded", keywords=("probe", "x")), make("SOP-ACT-v1", keywords=("probe",))]
+    answer = ask(STAFF, "probe x", docs=docs)
+    assert outcome(answer) == ("outdated", "only_superseded_match", ["SOP-OLD-v1"])
+    assert "SOP-ACT" not in answer.model_dump_json()
+
+
 def test_keywords_only_a_superseded_version_has_are_reported() -> None:
     # Coverage belongs to the family, so the active version is quoted though it lacks two of the terms.
     answer = ask(STAFF, "tension test on a frayed cable")
