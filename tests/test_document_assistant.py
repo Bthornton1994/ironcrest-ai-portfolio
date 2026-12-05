@@ -704,7 +704,10 @@ STAFF_ARGS = ["--role", "club_staff", "--club", "harbor"]
             ["Inspect", "lubricate"],
         ),
         (
-            "tension test", ["OUTDATED: ", "[SUPERSEDED, not current: see SOP-CABLE-v2] SOP-CABLE-v1, version 1"],
+            "tension test",
+            ["OUTDATED: only superseded versions of the best-matching SOP match, so no procedure is quoted. "
+             "Other SOPs that match fewer keywords are not named.\n",
+             "[SUPERSEDED, not current: see SOP-CABLE-v2] SOP-CABLE-v1, version 1"],
             ["Perform a 50 lb", "Remove the station"],
         ),
     ],
@@ -750,7 +753,7 @@ def test_cli_ask_json_qualifies_quoted_without_revealing_restricted_sops(
 @pytest.mark.parametrize(
     ("docs", "message"),
     [
-        ([make("SOP-PROBE-v1"), make("SOP-PROBE-v2")], "AMBIGUOUS: the matching SOP has several active versions"),
+        ([make("SOP-PROBE-v1"), make("SOP-PROBE-v2")], "AMBIGUOUS: the best-matching SOP has several active versions"),
         ([make(body=WAIVER)], "INSUFFICIENT: the text filters removed the whole body"),
     ],
 )
