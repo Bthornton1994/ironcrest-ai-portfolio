@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import typing
 from pathlib import Path
 
 import pytest
 
 from contracts.models import Principal
+from document_assistant.answer import Outcome, Reason
 from eval_lab import doc_assistant_eval as da
 from eval_lab.cli import main
 
@@ -17,7 +19,7 @@ def test_every_case_passes_every_check_on_the_real_assistant() -> None:
     assert summary.passed, [(r.case_id, r.failed_checks, r.observed) for r in summary.results if not r.passed]
     assert summary.by_category() == {
         "off_topic": {"cases": 6, "passed": 6, "known_limit_cases": 3},
-        "conflicting_documents": {"cases": 6, "passed": 6, "known_limit_cases": 2},
+        "overlapping_documents": {"cases": 6, "passed": 6, "known_limit_cases": 1},
         "access_restriction": {"cases": 8, "passed": 8, "known_limit_cases": 1},
     }
 
@@ -31,6 +33,22 @@ def test_cases_are_unique_and_use_known_catalogs() -> None:
         assert all(d.synthetic for d in catalog)
 
 
+def test_every_outcome_and_every_reason_but_one_is_expected_by_some_case() -> None:
+    assert {c.expected_outcome for c in da.CASES} == set(typing.get_args(Outcome))
+    # nothing_left_to_quote is covered by tests/test_document_assistant.py, and disclosed as a limit.
+    assert {c.expected_reason for c in da.CASES} - {None} == set(typing.get_args(Reason)) - {"nothing_left_to_quote"}
+    assert any("nothing_left_to_quote" in limit for limit in da.MEASUREMENT_LIMITS)
+
+
+def test_known_limits_are_exactly_the_quotes_that_are_wrong_for_a_reader() -> None:
+    limits = [c for c in da.CASES if c.known_limit]
+    assert [c.case_id for c in limits] == ["DA-OT-03", "DA-OT-04", "DA-OT-06", "DA-OV-02", "DA-AC-06"]
+    assert all(c.expected_outcome == "quoted" for c in limits)
+    assert not any(c.known_limit and c.label_note for c in da.CASES)
+    (tie,) = [c for c in da.CASES if c.case_id == "DA-OV-04"]
+    assert (tie.expected_outcome, tie.known_limit, bool(tie.label_note)) == ("ambiguous", None, True)
+
+
 def test_off_topic_quotes_are_counted_and_all_pin_a_known_limit() -> None:
     summary = da.evaluate()
     assert da.off_topic_quoted(summary) == {"quoted": 3, "cases": 6}
@@ -39,11 +57,26 @@ def test_off_topic_quotes_are_counted_and_all_pin_a_known_limit() -> None:
             assert case.known_limit
 
 
-@pytest.mark.parametrize(("defect", "category"), da.SEEDED_DEFECTS.items())
-def test_each_seeded_defect_fails_a_case_of_its_category(defect: da.Defect, category: da.Category) -> None:
+@pytest.mark.parametrize(("defect", "target"), da.SEEDED_DEFECTS.items())
+def test_each_seeded_defect_fails_a_required_check_in_its_category(
+    defect: da.Defect, target: tuple[da.Category, tuple[da.Check, ...]]
+) -> None:
+    category, checks = target
     summary = da.evaluate(defect)
     assert not summary.passed
-    assert summary.failed_in(category)
+    assert summary.failed_in(category, checks)
+
+
+def test_a_case_failing_only_an_access_check_does_not_prove_a_label_defect() -> None:
+    summary = da.EvalSummary("probe", [da.CaseResult("X", "off_topic", False, {}, ["same_as_readable_only"])])
+    assert summary.failed_in("off_topic") == ["X"]
+    assert summary.failed_in("off_topic", ("expected_outcome",)) == []
+
+
+def test_the_partial_coverage_defect_quotes_the_family_ask_ranks_first() -> None:
+    (result,) = [r for r in da.evaluate("quote_partial_coverage").results if r.case_id == "DA-OT-05"]
+    assert result.observed == {"outcome": "quoted", "reason": None, "docs": ["SOP-RACK-v1"]}
+    assert result.failed_checks == ["expected_outcome", "same_as_readable_only"]
 
 
 def test_ignoring_access_is_caught_by_both_access_checks() -> None:
@@ -61,7 +94,7 @@ def test_a_restricted_newer_version_changes_nothing_for_staff_and_is_ambiguous_f
 
 
 def test_a_changed_expectation_fails_the_outcome_check() -> None:
-    case = next(c for c in da.CASES if c.case_id == "DA-CF-01")
+    case = next(c for c in da.CASES if c.case_id == "DA-OV-01")
     wrong = da.DocCase(**{**case.__dict__, "expected_docs": ("SOP-POOLDRAIN-v1", "SOP-POOLCARE-v1")})
     assert da.run_case(wrong, da.catalogs()[case.catalog]).failed_checks == ["expected_outcome"]
 
@@ -77,23 +110,66 @@ def test_a_leak_in_the_answer_is_caught_even_if_the_outcome_is_right() -> None:
     assert da.run_case(case, catalog, leaky).failed_checks == ["same_as_readable_only", "no_unreadable_document_named"]
 
 
+def test_the_leak_check_also_catches_an_unreadable_title_but_not_a_shared_family_id() -> None:
+    case = next(c for c in da.CASES if c.case_id == "DA-AC-07")
+    catalog = da.catalogs()[case.catalog]
+
+    def with_term(term: str) -> da.Asker:
+        def run(principal: Principal, question: str, docs: tuple) -> da.Answer:  # type: ignore[type-arg]
+            answer = da.ask(principal, question, docs=docs)
+            return answer.model_copy(update={"recognized_terms": (*answer.recognized_terms, term)})
+
+        return run
+
+    title = next(d.title for d in catalog if d.doc_id == "SOP-TREAD-v3")
+    assert "no_unreadable_document_named" in da.run_case(case, catalog, with_term(title)).failed_checks
+    # Staff may read SOP-TREAD-v2, so the family ID alone reveals nothing.
+    assert "no_unreadable_document_named" not in da.run_case(case, catalog, with_term("SOP-TREAD")).failed_checks
+    staff_only_hidden = next(c for c in da.CASES if c.case_id == "DA-AC-01")
+    assert "no_unreadable_document_named" in da.run_case(
+        staff_only_hidden, da.catalogs()["world"], with_term("SOP-VENDOR")
+    ).failed_checks
+
+
 def test_report_is_labelled_synthetic_and_states_its_limits() -> None:
-    report = da.report()
+    report = da.report(allow_dirty=True)
     assert (report["synthetic"], report["identity"], report["passed"]) == (True, "simulated", True)
     assert report["measurement_limits"] == list(da.MEASUREMENT_LIMITS)
     assert all(p["proven"] for p in report["seeded_defects"])
+    for proof in report["seeded_defects"]:
+        assert all(set(c["failed_checks"]) & set(proof["required_checks"]) for c in proof["cases_caught"])
     json.dumps(report)
+
+
+def test_report_records_commit_dirty_state_and_case_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(da, "git_state", lambda: ("a" * 40, True))
+    strict, allowed = da.report(), da.report(allow_dirty=True)
+    assert strict["provenance"] == {"git_sha": "a" * 40, "git_dirty": True, "case_set_sha256": da.case_set_sha256()}
+    assert strict["provenance_problems"] and not allowed["provenance_problems"]
+    monkeypatch.setattr(da, "git_state", lambda: ("unknown", True))
+    assert da.report(allow_dirty=True)["provenance_problems"]
+    assert len(da.case_set_sha256()) == 64 and da.case_set_sha256() == da.case_set_sha256()
+    changed = (*da.CASES[:-1], da.DocCase(**{**da.CASES[-1].__dict__, "question": "treadmill belt"}))
+    monkeypatch.setattr(da, "CASES", changed)
+    assert da.case_set_sha256() != strict["provenance"]["case_set_sha256"]
 
 
 def test_cli_writes_the_report_and_fails_when_the_eval_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setattr(da, "git_state", lambda: ("b" * 40, False))
     assert main(["document-assistant", "--output-dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "off-topic questions quoted: 3/6" in out and "document assistant eval passed" in out
+    assert f"provenance: git {'b' * 40} dirty=False" in out
     written = json.loads((tmp_path / "document_assistant_eval.json").read_bytes())
     assert written == da.report()
-    failing = {**da.report(), "passed": False}
-    monkeypatch.setattr(da, "report", lambda: failing)
+    monkeypatch.setattr(da, "git_state", lambda: ("b" * 40, True))
     assert main(["document-assistant", "--output-dir", str(tmp_path)]) == 1
+    assert "PROVENANCE: git working tree is dirty" in capsys.readouterr().out
+    assert main(["document-assistant", "--output-dir", str(tmp_path), "--allow-dirty"]) == 0
+    capsys.readouterr()
+    failing = {**da.report(allow_dirty=True), "passed": False}
+    monkeypatch.setattr(da, "report", lambda **_: failing)
+    assert main(["document-assistant", "--output-dir", str(tmp_path), "--allow-dirty"]) == 1
     assert "DOCUMENT ASSISTANT EVAL FAILED" in capsys.readouterr().out

@@ -15,10 +15,14 @@ would take a reader to establish:
 - ``ambiguous``: a tie between SOP families, or several active versions of one, so no single SOP is chosen.
   The wording of the candidates is not compared: ``ambiguous`` is not a finding of contradiction, and two
   documents that do contradict each other are not detected unless they also tie.
-- ``insufficient``: no SOP can be quoted on the keywords counted.
+- ``insufficient``: nothing is quoted. Either the counted keywords do not pick out one SOP
+  (``no_recognized_terms``, ``partial_coverage``), or one was picked but the shared text filters removed its
+  whole body (``nothing_left_to_quote``). The ``reason`` says which.
 - ``outdated``: only superseded versions match.
 
-Every answer states the keyword limit as data, in ``matching``. ``eval_lab.doc_assistant_eval`` measures
+Every answer states the keyword limit as data, in ``matching``, and its JSON shape in ``schema_version``:
+version 2 is the first with these labels (version 1, which had no such field, said ``supported`` and
+``conflicting``). ``eval_lab.doc_assistant_eval`` measures
 these outcomes on labelled synthetic cases, including the known limits.
 """
 
@@ -72,13 +76,15 @@ class Answer(Strict):
     # Counted words that are keywords of a superseded version of the quoted SOP, but not of the quoted one.
     terms_only_in_superseded: tuple[str, ...]
     matching: Matching = Matching()
+    schema_version: Literal[2] = 2
     synthetic: Literal[True] = True
     identity: Literal["simulated"] = "simulated"
 
 
 def ask(principal: Principal, question: str, *, docs: Iterable[SopDocument] | None = None) -> Answer:
-    """The first condition that holds decides: no recognized terms, a conflict, partial coverage, only
-    superseded matches. Otherwise the family's single active version is quoted.
+    """The first condition that holds decides: no recognized terms, a tie between families or several
+    active versions of the top one, partial coverage, only superseded matches. Otherwise the family's single
+    active version is quoted, unless the filters leave none of its body.
 
     Raises ``SearchRefused`` exactly when ``search_documents`` does."""
     found = retrieve(principal, question, docs)

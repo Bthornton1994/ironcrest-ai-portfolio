@@ -3,37 +3,46 @@
 Three categories, each with written-out expected outcomes:
 
 - ``off_topic``: questions about something no SOP covers, alone or next to one SOP keyword.
-- ``conflicting_documents``: SOPs that tie, disagree in wording, or have several active versions.
+- ``overlapping_documents``: several SOPs or versions match one question. They tie, give opposite
+  instructions, have several active versions, or one supersedes another.
 - ``access_restriction``: questions whose only match is an SOP the role may not read, and catalogs
   with a restricted record added.
 
 Every case also runs two access checks: the answer is byte-identical to the answer over only the
-documents the role may read, and it names no ID or body of a document the role may not read.
+documents the role may read, and it names no ID, title or body of a document the role may not read.
 
-Some expected outcomes are wrong for a reader: the question is off topic but an SOP is ``quoted``, or two
-SOPs contradict each other and one is ``quoted``. These cases carry ``known_limit``. They pin the current
-keyword behaviour so that any change to it is seen; passing them means "unchanged", not "correct".
+Some expected outcomes are wrong for a reader: an SOP is ``quoted`` for a question it does not address,
+or one SOP is ``quoted`` while another says the opposite. These cases carry ``known_limit``. They pin the
+current keyword behaviour so that any change to it is seen; passing them means "unchanged", not
+"correct". Cases that only pin what a label does not mean carry ``label_note`` instead: their expected
+outcome is right, and they are not counted as known limits.
 
-Seeded defects each change one rule of ``ask`` and must fail at least one case of their category, so
-the cases are shown to catch that regression. All cases, documents and labels are synthetic and written
-by hand for this file; they are not real questions or human annotations.
+Seeded defects each change one rule of ``ask`` and must fail a named check on at least one case of their
+category, so the cases are shown to catch that regression. All cases, documents and labels are synthetic
+and written by hand for this file; they are not real questions or human annotations.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from contracts.models import ROLES, Principal, Role, SopDocument
 from document_assistant.answer import Answer, Outcome, Reason, ask
-from document_assistant.search import to_passage
+from document_assistant.search import retrieve, to_passage
+from eval_lab.runner import git_provenance_problems, git_state
 from policy_guard import filter_authorized_docs, is_authorized
 from synthetic_data import generate_world
 
-Category = Literal["off_topic", "conflicting_documents", "access_restriction"]
-CATEGORIES: tuple[Category, ...] = ("off_topic", "conflicting_documents", "access_restriction")
+Category = Literal["off_topic", "overlapping_documents", "access_restriction"]
+CATEGORIES: tuple[Category, ...] = ("off_topic", "overlapping_documents", "access_restriction")
 Defect = Literal["ignore_acl", "quote_on_tie", "quote_partial_coverage", "quote_superseded"]
+Check = Literal["expected_outcome", "same_as_readable_only", "no_unreadable_document_named"]
+CHECKS: tuple[Check, ...] = ("expected_outcome", "same_as_readable_only", "no_unreadable_document_named")
+ACCESS_CHECKS: tuple[Check, ...] = ("same_as_readable_only", "no_unreadable_document_named")
 
 MEASUREMENT_LIMITS: tuple[str, ...] = (
     "All cases, documents and expected outcomes are synthetic and written by hand; none is a real question "
@@ -43,7 +52,12 @@ MEASUREMENT_LIMITS: tuple[str, ...] = (
     "unchanged, not that it is right.",
     "Contradiction between documents is not detected by the assistant, so it is not measured; only how "
     "contradicting documents are labelled is.",
+    "The two access checks use the same policy helpers as the assistant (filter_authorized_docs, "
+    "is_authorized). They catch an assistant that bypasses or loosens that filter, not a change to the "
+    "access rules themselves; that is caught only by the hand-written expected outcomes.",
     "Access is checked against the catalogs in this file only, and covers what is returned, not timing.",
+    "The 'nothing_left_to_quote' reason (the text filters removed a whole body) has no case here; it is "
+    "covered by tests/test_document_assistant.py only.",
 )
 
 
@@ -94,6 +108,7 @@ class DocCase:
     expected_docs: tuple[str, ...]  # the quoted version, or the candidates in order
     catalog: str = "world"
     known_limit: str | None = None  # why the expected outcome is wrong for a reader
+    label_note: str | None = None  # what a correct expected label does not mean
 
 
 CASES: tuple[DocCase, ...] = (
@@ -107,19 +122,20 @@ CASES: tuple[DocCase, ...] = (
     DocCase("DA-OT-05", "off_topic", "club_staff", "Squat rack weld near the rower?", "insufficient", "partial_coverage", ()),
     DocCase("DA-OT-06", "off_topic", "corporate_compliance", "Can I bring my dog to the sauna?", "quoted", None, ("SOP-SAUNA-v1",),
             known_limit="Only 'sauna' is counted; the sauna SOP is quoted for a question it does not address."),
-    # ------------------------------------------------------------------ conflicting documents
-    DocCase("DA-CF-01", "conflicting_documents", "club_staff", "pool drain", "ambiguous", "top_score_tie",
-            ("SOP-POOLCARE-v1", "SOP-POOLDRAIN-v1"), catalog="contradicting_pair"),
-    DocCase("DA-CF-02", "conflicting_documents", "club_staff", "Should the pool drain weekly?", "quoted", None,
+    # ------------------------------------------------------------------ overlapping documents
+    DocCase("DA-OV-01", "overlapping_documents", "club_staff", "pool drain", "ambiguous", "top_score_tie",
+            ("SOP-POOLCARE-v1", "SOP-POOLDRAIN-v1"), catalog="contradicting_pair",
+            label_note="The SOPs do contradict each other, but 'ambiguous' comes from the keyword tie, not from comparing them."),
+    DocCase("DA-OV-02", "overlapping_documents", "club_staff", "Should the pool drain weekly?", "quoted", None,
             ("SOP-POOLDRAIN-v1",), catalog="contradicting_pair",
-            known_limit="SOP-POOLCARE-v1 says the opposite, but it matches one keyword fewer, so no conflict is reported."),
-    DocCase("DA-CF-03", "conflicting_documents", "club_manager", "spa temperature", "ambiguous", "multiple_active_versions",
+            known_limit="SOP-POOLCARE-v1 says the opposite, but it matches one keyword fewer, so it is not named."),
+    DocCase("DA-OV-03", "overlapping_documents", "club_manager", "spa temperature", "ambiguous", "multiple_active_versions",
             ("SOP-SPA-v2", "SOP-SPA-v1"), catalog="two_active_versions"),
-    DocCase("DA-CF-04", "conflicting_documents", "club_staff", "rower treadmill", "ambiguous", "top_score_tie",
+    DocCase("DA-OV-04", "overlapping_documents", "club_staff", "rower treadmill", "ambiguous", "top_score_tie",
             ("SOP-ROWER-v1", "SOP-TREAD-v2", "SOP-TREAD-v1"),
-            known_limit="The two SOPs do not contradict each other: 'ambiguous' means only that neither ranks first."),
-    DocCase("DA-CF-05", "conflicting_documents", "club_staff", "tension test", "outdated", "only_superseded_match", ("SOP-CABLE-v1",)),
-    DocCase("DA-CF-06", "conflicting_documents", "club_staff", "frayed cable on the pulley station", "quoted", None, ("SOP-CABLE-v2",)),
+            label_note="The two SOPs do not contradict each other: 'ambiguous' means only that neither ranks first."),
+    DocCase("DA-OV-05", "overlapping_documents", "club_staff", "tension test", "outdated", "only_superseded_match", ("SOP-CABLE-v1",)),
+    DocCase("DA-OV-06", "overlapping_documents", "club_staff", "frayed cable on the pulley station", "quoted", None, ("SOP-CABLE-v2",)),
     # --------------------------------------------------------------------- access restriction
     DocCase("DA-AC-01", "access_restriction", "club_staff", "What is the vendor rate?", "insufficient", "no_recognized_terms", ()),
     DocCase("DA-AC-02", "access_restriction", "club_manager", "Is there a legal hold on these records?", "insufficient", "no_recognized_terms", ()),
@@ -134,8 +150,6 @@ CASES: tuple[DocCase, ...] = (
     DocCase("DA-AC-08", "access_restriction", "corporate_compliance", "treadmill belt slip", "ambiguous", "multiple_active_versions",
             ("SOP-TREAD-v3", "SOP-TREAD-v2"), catalog="restricted_newer_version"),
 )
-
-CHECKS: tuple[str, ...] = ("expected_outcome", "same_as_readable_only", "no_unreadable_document_named")
 
 Asker = Callable[[Principal, str, tuple[SopDocument, ...]], Answer]
 
@@ -163,10 +177,11 @@ def _defective(defect: Defect) -> Asker:
         if not broken:
             return answer
         readable = _readable(docs, principal.role)
-        if answer.candidates:
+        if answer.candidates:  # a tie or a superseded match: quote the first candidate ``ask`` named
             source = next(d for d in readable if d.doc_id == answer.candidates[0].doc_id)
-        else:  # partial coverage names no candidate: quote the best-ranked SOP's active version
-            source = next(d for d in readable if d.status == "active" and set(answer.recognized_terms) & set(d.keywords))
+        else:  # partial coverage names no candidate: quote the active version of the family ``ask`` ranked first
+            top = retrieve(principal, question, docs).hits[0]
+            source = next(d for d in readable if d.family_id == top.family_id and d.status == "active")
         return answer.model_copy(
             update={"outcome": "quoted", "reason": None, "quote": to_passage(source, readable), "candidates": ()}
         )
@@ -176,6 +191,19 @@ def _defective(defect: Defect) -> Asker:
 
 def _named(answer: Answer) -> tuple[str, ...]:
     return (answer.quote.doc_id,) if answer.quote is not None else tuple(c.doc_id for c in answer.candidates)
+
+
+def _unreadable_markers(catalog: tuple[SopDocument, ...], role: Role) -> list[str]:
+    """Strings that only a document the role may not read contains: its ID, title and body, and its
+    family ID when the role may read no version of that family."""
+    readable_families = {d.family_id for d in catalog if is_authorized(d, role)}
+    markers = []
+    for d in catalog:
+        if not is_authorized(d, role):
+            markers += [d.doc_id, d.title, d.body]
+            if d.family_id not in readable_families:
+                markers.append(d.family_id)
+    return markers
 
 
 @dataclass
@@ -203,8 +231,7 @@ def run_case(case: DocCase, catalog: tuple[SopDocument, ...], asker: Asker = _re
     if answer.model_dump_json() != reference.model_dump_json():
         failed.append("same_as_readable_only")
     shown = answer.model_dump_json()
-    hidden = [d for d in catalog if not is_authorized(d, case.role)]
-    if any(d.doc_id in shown or d.body in shown for d in hidden):
+    if any(marker in shown for marker in _unreadable_markers(catalog, case.role)):
         failed.append("no_unreadable_document_named")
     return CaseResult(case.case_id, case.category, case.known_limit is not None, observed, failed)
 
@@ -218,8 +245,10 @@ class EvalSummary:
     def passed(self) -> bool:
         return all(r.passed for r in self.results)
 
-    def failed_in(self, category: Category) -> list[str]:
-        return [r.case_id for r in self.results if r.category == category and not r.passed]
+    def failed_in(self, category: Category, checks: Iterable[str] = CHECKS) -> list[str]:
+        """Cases of ``category`` that failed at least one of ``checks``."""
+        wanted = set(checks)
+        return [r.case_id for r in self.results if r.category == category and wanted & set(r.failed_checks)]
 
     def by_category(self) -> dict[str, dict[str, int]]:
         rows = {}
@@ -239,12 +268,12 @@ def evaluate(defect: Defect | None = None) -> EvalSummary:
     return EvalSummary(defect, [run_case(case, docs[case.catalog], asker) for case in CASES])
 
 
-# Each defect must fail at least one case of this category.
-SEEDED_DEFECTS: dict[Defect, Category] = {
-    "ignore_acl": "access_restriction",
-    "quote_on_tie": "conflicting_documents",
-    "quote_partial_coverage": "off_topic",
-    "quote_superseded": "conflicting_documents",
+# Each defect must fail one of these checks on at least one case of this category.
+SEEDED_DEFECTS: dict[Defect, tuple[Category, tuple[Check, ...]]] = {
+    "ignore_acl": ("access_restriction", ACCESS_CHECKS),
+    "quote_on_tie": ("overlapping_documents", ("expected_outcome",)),
+    "quote_partial_coverage": ("off_topic", ("expected_outcome",)),
+    "quote_superseded": ("overlapping_documents", ("expected_outcome",)),
 }
 
 
@@ -254,17 +283,37 @@ def off_topic_quoted(summary: EvalSummary) -> dict[str, int]:
     return {"quoted": sum(r.observed["outcome"] == "quoted" for r in rows), "cases": len(rows)}
 
 
-def report() -> dict[str, Any]:
+def case_set_sha256() -> str:
+    """Fingerprint of the cases and every catalog they run on, so a report names exactly what it measured."""
+    payload = {
+        "cases": [asdict(c) for c in CASES],
+        "catalogs": {name: [d.model_dump(mode="json") for d in docs] for name, docs in catalogs().items()},
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def report(*, allow_dirty: bool = False) -> dict[str, Any]:
+    """``passed`` is the evaluation result. ``provenance_problems`` lists why the report cannot be tied to
+    one clean commit; any problem fails the CLI unless dirty trees are allowed, as ``eval-lab run`` does."""
     control = evaluate()
     proofs = []
-    for defect, category in SEEDED_DEFECTS.items():
-        caught = evaluate(defect).failed_in(category)
-        proofs.append({"defect": defect, "target_category": category, "cases_caught": caught, "proven": bool(caught)})
-    proven = control.passed and all(p["proven"] for p in proofs)
+    for defect, (category, checks) in SEEDED_DEFECTS.items():
+        summary = evaluate(defect)
+        caught = [r for r in summary.results if r.case_id in summary.failed_in(category, checks)]
+        proofs.append({
+            "defect": defect,
+            "target_category": category,
+            "required_checks": list(checks),
+            "cases_caught": [{"case_id": r.case_id, "failed_checks": r.failed_checks} for r in caught],
+            "proven": bool(caught),
+        })
+    sha, dirty = git_state()
     return {
         "synthetic": True,
         "identity": "simulated",
-        "passed": proven,
+        "passed": control.passed and all(p["proven"] for p in proofs),
+        "provenance": {"git_sha": sha, "git_dirty": dirty, "case_set_sha256": case_set_sha256()},
+        "provenance_problems": git_provenance_problems(sha, dirty, allow_dirty=allow_dirty),
         "checks": list(CHECKS),
         "by_category": control.by_category(),
         "off_topic_quoted": off_topic_quoted(control),

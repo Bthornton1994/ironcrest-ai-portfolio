@@ -476,7 +476,8 @@ def test_quoted_is_the_whole_active_body_with_its_citation(
     assert outcome(answer) == ("quoted", None, [doc_id])
     assert answer.model_dump() == {
         "outcome": "quoted", "reason": None, "candidates": (), "recognized_terms": terms,
-        "terms_only_in_superseded": (), "matching": MATCHING, "synthetic": True, "identity": "simulated",
+        "terms_only_in_superseded": (), "matching": MATCHING, "schema_version": 2, "synthetic": True,
+        "identity": "simulated",
         "quote": {
             "doc_id": doc_id, "family_id": source.family_id, "version": source.version, "status": "active",
             "superseded_by": None, "title": source.title, "text": source.body,

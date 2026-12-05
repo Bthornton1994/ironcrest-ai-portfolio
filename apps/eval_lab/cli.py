@@ -151,8 +151,12 @@ def cmd_prove_gates(args: argparse.Namespace) -> int:
 def cmd_document_assistant(args: argparse.Namespace) -> int:
     from eval_lab.doc_assistant_eval import report
 
-    result = report()
+    result = report(allow_dirty=args.allow_dirty)
     print("document assistant eval (100% synthetic cases; expected outcomes written by hand)")
+    prov = result["provenance"]
+    print(f"provenance: git {prov['git_sha']} dirty={prov['git_dirty']} cases {prov['case_set_sha256'][:12]}")
+    for problem in result["provenance_problems"]:
+        print(f"PROVENANCE: {problem}")
     for category, row in result["by_category"].items():
         print(f"{category:<22} {row['passed']}/{row['cases']} passed  ({row['known_limit_cases']} pin a known limit)")
     off_topic = result["off_topic_quoted"]
@@ -162,14 +166,16 @@ def cmd_document_assistant(args: argparse.Namespace) -> int:
             print(f"FAILED {case['case_id']}: {', '.join(case['failed_checks'])}; observed {case['observed']}")
     for proof in result["seeded_defects"]:
         mark = "PROVEN" if proof["proven"] else "NOT PROVEN"
-        print(f"{mark:<10} {proof['defect']}: fails {proof['target_category']} case(s) {proof['cases_caught']}")
+        caught = ", ".join(f"{c['case_id']} ({'/'.join(c['failed_checks'])})" for c in proof["cases_caught"]) or "none"
+        print(f"{mark:<10} {proof['defect']}: fails {proof['target_category']} case(s) {caught}")
     if args.output_dir:
         out = Path(args.output_dir)
         out.mkdir(parents=True, exist_ok=True)
         (out / "document_assistant_eval.json").write_bytes((json.dumps(result, indent=2) + "\n").encode())
         print(f"report: {out / 'document_assistant_eval.json'}")
-    print("document assistant eval passed" if result["passed"] else "DOCUMENT ASSISTANT EVAL FAILED")
-    return 0 if result["passed"] else 1
+    ok = result["passed"] and not result["provenance_problems"]
+    print("document assistant eval passed" if ok else "DOCUMENT ASSISTANT EVAL FAILED")
+    return 0 if ok else 1
 
 
 def cmd_build_datasets(_: argparse.Namespace) -> int:
@@ -193,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         "document-assistant", help="run the labelled Document Assistant cases and prove seeded defects fail them"
     )
     docs.add_argument("--output-dir", default="artifacts/p3-document-assistant-eval")
+    docs.add_argument("--allow-dirty", action="store_true", help="let the provenance check pass on a dirty git tree (recorded in the report)")
     docs.set_defaults(func=cmd_document_assistant)
     build = sub.add_parser("build-datasets", help="regenerate the versioned datasets and manifest")
     build.set_defaults(func=cmd_build_datasets)
