@@ -450,7 +450,7 @@ MATCHING = {
 
 def outcome(answer: Answer) -> tuple[str, str | None, list[str]]:
     """The outcome, its reason and the versions named. Checks what must hold for every answer."""
-    assert (answer.outcome == "supported") == (answer.reason is None) == (answer.quote is not None)
+    assert (answer.outcome == "quoted") == (answer.reason is None) == (answer.quote is not None)
     assert answer.matching.model_dump() == MATCHING
     if answer.quote is not None:
         assert answer.quote.status == "active" and answer.quote.text and answer.candidates == ()
@@ -468,14 +468,14 @@ def outcome(answer: Answer) -> tuple[str, str | None, list[str]]:
         (COMPLIANCE, "vendor rate", "SOP-VENDOR-v1", ("rate", "vendor")),
     ],
 )
-def test_supported_quotes_the_whole_active_body_with_its_citation(
+def test_quoted_is_the_whole_active_body_with_its_citation(
     principal: Principal, question: str, doc_id: str, terms: tuple[str, ...]
 ) -> None:
     answer = ask(principal, question)
     source = generate_world().sop(doc_id)
-    assert outcome(answer) == ("supported", None, [doc_id])
+    assert outcome(answer) == ("quoted", None, [doc_id])
     assert answer.model_dump() == {
-        "outcome": "supported", "reason": None, "candidates": (), "recognized_terms": terms,
+        "outcome": "quoted", "reason": None, "candidates": (), "recognized_terms": terms,
         "terms_only_in_superseded": (), "matching": MATCHING, "synthetic": True, "identity": "simulated",
         "quote": {
             "doc_id": doc_id, "family_id": source.family_id, "version": source.version, "status": "active",
@@ -486,14 +486,14 @@ def test_supported_quotes_the_whole_active_body_with_its_citation(
 
 
 def test_every_single_keyword_question_quotes_exactly_what_search_returns() -> None:
-    supported = 0
+    quoted = 0
     for principal in (STAFF, MANAGER, COMPLIANCE):
         for keyword in EVERY_KEYWORD.split():
             answer = ask(principal, keyword)
             if answer.quote is not None:
-                supported += 1
+                quoted += 1
                 assert answer.quote == search_documents(principal, keyword).passages[0]
-    assert supported > 50
+    assert quoted > 50
 
 
 def test_a_changed_quote_is_disclosed_as_search_discloses_it() -> None:
@@ -525,26 +525,26 @@ def test_insufficient(question: str, reason: str, terms: tuple[str, ...]) -> Non
     assert answer.recognized_terms == terms
 
 
-def test_a_tie_between_families_is_conflicting_and_names_every_matching_version() -> None:
+def test_a_tie_between_families_is_ambiguous_and_names_every_matching_version() -> None:
     assert outcome(ask(STAFF, "rower or treadmill")) == (
-        "conflicting", "top_score_tie", ["SOP-ROWER-v1", "SOP-TREAD-v2", "SOP-TREAD-v1"],
+        "ambiguous", "top_score_tie", ["SOP-ROWER-v1", "SOP-TREAD-v2", "SOP-TREAD-v1"],
     )
     # Also when both cover everything, and only for the top score.
     docs = [make("SOP-ALPHA-v1"), make("SOP-BRAVO-v1"), make("SOP-DELTA-v1", keywords=("other",))]
-    assert outcome(ask(STAFF, "probe", docs=docs)) == ("conflicting", "top_score_tie", ["SOP-ALPHA-v1", "SOP-BRAVO-v1"])
+    assert outcome(ask(STAFF, "probe", docs=docs)) == ("ambiguous", "top_score_tie", ["SOP-ALPHA-v1", "SOP-BRAVO-v1"])
     docs = [make("SOP-ALPHA-v1", keywords=("probe", "x")), make("SOP-BRAVO-v1"), make("SOP-DELTA-v1")]
-    assert outcome(ask(STAFF, "probe x", docs=docs)) == ("supported", None, ["SOP-ALPHA-v1"])
+    assert outcome(ask(STAFF, "probe x", docs=docs)) == ("quoted", None, ["SOP-ALPHA-v1"])
 
 
 @pytest.mark.parametrize("question", ["probe", "old", "probe extra elsewhere"])
-def test_several_readable_active_versions_are_conflicting(question: str) -> None:
+def test_several_readable_active_versions_are_ambiguous(question: str) -> None:
     # Even if only one of them, or only a superseded version, matches, or coverage is partial.
     docs = [
         make("SOP-PROBE-v1", status="superseded", keywords=("old",)), make("SOP-PROBE-v2", keywords=("other",)),
         make("SOP-PROBE-v3", keywords=("probe", "extra")), make("SOP-ELSE-v1", keywords=("elsewhere",)),
     ]
     assert outcome(ask(STAFF, question, docs=docs)) == (
-        "conflicting", "multiple_active_versions", ["SOP-PROBE-v3", "SOP-PROBE-v2"],
+        "ambiguous", "multiple_active_versions", ["SOP-PROBE-v3", "SOP-PROBE-v2"],
     )
 
 
@@ -576,20 +576,20 @@ def test_outdated_invents_no_replacement(others: list[SopDocument]) -> None:
 def test_keywords_only_a_superseded_version_has_are_reported() -> None:
     # Coverage belongs to the family, so the active version is quoted though it lacks two of the terms.
     answer = ask(STAFF, "tension test on a frayed cable")
-    assert outcome(answer) == ("supported", None, ["SOP-CABLE-v2"])
+    assert outcome(answer) == ("quoted", None, ["SOP-CABLE-v2"])
     assert answer.terms_only_in_superseded == ("tension", "test")
 
 
 def test_known_limit_unrecognized_words_do_not_lower_coverage() -> None:
     # The question is about a vendor's rate. Only "treadmill" is a keyword staff can match.
     answer = ask(STAFF, "What is the vendor rate for treadmill repair visits?")
-    assert outcome(answer) == ("supported", None, ["SOP-TREAD-v2"])
+    assert outcome(answer) == ("quoted", None, ["SOP-TREAD-v2"])
     assert answer.recognized_terms == ("treadmill",)
 
 
 def test_known_limit_contradictory_wording_is_not_detected() -> None:
     docs = [make("SOP-ALPHA-v1", body="Keep it open.", keywords=("probe", "x")), make("SOP-BRAVO-v1", body="Close it.")]
-    assert outcome(ask(STAFF, "probe x", docs=docs)) == ("supported", None, ["SOP-ALPHA-v1"])
+    assert outcome(ask(STAFF, "probe x", docs=docs)) == ("quoted", None, ["SOP-ALPHA-v1"])
 
 
 @pytest.mark.parametrize(
@@ -602,9 +602,9 @@ def test_restricted_records_do_not_change_an_unauthorized_answer(
     catalog: str, principal: Principal, readers: tuple[str, ...]
 ) -> None:
     questions = {
-        "treadmill belt slip": "supported", "rower parking": "supported", "sauna heater": "supported",
+        "treadmill belt slip": "quoted", "rower parking": "quoted", "sauna heater": "quoted",
         "parking": "insufficient", "vendor rate": "insufficient", "legal hold": "insufficient",
-        "squat rack weld rower": "insufficient", "rower treadmill": "conflicting", "tension test": "outdated",
+        "squat rack weld rower": "insufficient", "rower treadmill": "ambiguous", "tension test": "outdated",
         "tighten": "outdated",
     }
     for question, expected in questions.items():
@@ -616,7 +616,7 @@ def test_restricted_records_do_not_change_an_unauthorized_answer(
 
 def test_the_same_changes_alter_the_answer_of_a_permitted_role() -> None:
     catalogs = CATALOGS[CORPORATE_ONLY]
-    assert ask(COMPLIANCE, "legal hold").outcome == "supported"
+    assert ask(COMPLIANCE, "legal hold").outcome == "quoted"
     assert ask(COMPLIANCE, "legal hold", docs=catalogs["removed"]).outcome == "insufficient"
     assert ask(COMPLIANCE, "rower", docs=catalogs["modified"]).reason == "top_score_tie"
     assert ask(COMPLIANCE, "treadmill belt slip", docs=catalogs["added_newer_version"]).reason == (
@@ -639,7 +639,7 @@ def test_ask_retrieves_once_from_authorized_documents_only(monkeypatch: pytest.M
     record("vocabulary", 0)
     record("search", 1)
     # An iterator can be read only once, so a second pass over the catalog would find nothing.
-    assert ask(STAFF, "treadmill belt", docs=iter(SOPS)).outcome == "supported"
+    assert ask(STAFF, "treadmill belt", docs=iter(SOPS)).outcome == "quoted"
     readable = {d.doc_id for d in SOPS if is_authorized(d, "club_staff")}
     assert calls == [("vocabulary", readable), ("search", readable)]
 
@@ -672,7 +672,7 @@ STAFF_ARGS = ["--role", "club_staff", "--club", "harbor"]
     [
         (
             "tension test on a frayed cable",
-            ["SUPPORTED: the versions of SOP-CABLE together cover every matched keyword, but the cited version, "
+            ["QUOTED: the versions of SOP-CABLE together cover every matched keyword, but the cited version, "
              "SOP-CABLE-v2, does not.\nKeywords of a superseded version only: tension, test. "
              "The quote may not address them. Check that the quote answers the question.\n",
              "Matched keywords: cable, frayed, tension, test. All other words were ignored.",
@@ -681,17 +681,17 @@ STAFF_ARGS = ["--role", "club_staff", "--club", "harbor"]
         ),
         (  # The same SOP, without the words that only its superseded version has.
             "what about a frayed cable",
-            ["SUPPORTED: every matched keyword is a keyword of the cited version, SOP-CABLE-v2. "
+            ["QUOTED: every matched keyword is a keyword of the cited version, SOP-CABLE-v2. "
              "Check that the quote answers the question.\n",
              "Matched keywords: cable, frayed. All other words were ignored.",
              "[ACTIVE] Frayed cable handling (2026)\nSOP-CABLE-v2, version 2\nRemove the station from use"],
             ["superseded", "may not address", "together"],
         ),
-        ("sauna heater", ["SUPPORTED: ", "(Not verbatim. Changes to the source title or text: "], ["superseded"]),
+        ("sauna heater", ["QUOTED: ", "(Not verbatim. Changes to the source title or text: "], ["superseded"]),
         ("vendor rate", ["INSUFFICIENT: no word"], ["Matched keywords", "SOP-"]),
         ("squat rack weld rower", ["INSUFFICIENT: no single SOP"], ["SOP-"]),
         (
-            "rower rack", ["CONFLICTING: ", "[ACTIVE] SOP-RACK-v1, version 1\n[ACTIVE] SOP-ROWER-v1, version 1"],
+            "rower rack", ["AMBIGUOUS: ", "[ACTIVE] SOP-RACK-v1, version 1\n[ACTIVE] SOP-ROWER-v1, version 1"],
             ["Inspect", "lubricate"],
         ),
         (
@@ -720,13 +720,13 @@ def test_cli_ask_outcomes(
     ],
     ids=["off_topic", "superseded_only_terms"],
 )
-def test_cli_ask_json_qualifies_supported_without_revealing_restricted_sops(
+def test_cli_ask_json_qualifies_quoted_without_revealing_restricted_sops(
     question: str, doc_id: str, terms: list[str], only_in_superseded: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["ask", question, "--json", *STAFF_ARGS]) == 0
     out = capsys.readouterr().out
     answer = json.loads(out)
-    assert (answer["outcome"], answer["quote"]["doc_id"]) == ("supported", doc_id)
+    assert (answer["outcome"], answer["quote"]["doc_id"]) == ("quoted", doc_id)
     assert (answer["recognized_terms"], answer["terms_only_in_superseded"]) == (terms, only_in_superseded)
     assert answer["matching"] == MATCHING
     # Nothing from a restricted SOP, and the same output as if none existed.
@@ -741,7 +741,7 @@ def test_cli_ask_json_qualifies_supported_without_revealing_restricted_sops(
 @pytest.mark.parametrize(
     ("docs", "message"),
     [
-        ([make("SOP-PROBE-v1"), make("SOP-PROBE-v2")], "CONFLICTING: the matching SOP has several active versions"),
+        ([make("SOP-PROBE-v1"), make("SOP-PROBE-v2")], "AMBIGUOUS: the matching SOP has several active versions"),
         ([make(body=WAIVER)], "INSUFFICIENT: the text filters removed the whole body"),
     ],
 )

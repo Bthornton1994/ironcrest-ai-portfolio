@@ -14,4 +14,4 @@ Operating rules for humans and coding agents working in this repository.
 - No live paid model calls in tests or the default CLI. The live adapter boundary (`ModelAdapter`) stays opt-in.
 - Tracked text files use LF line endings only; `tests/test_line_endings.py` fails on any CR byte in text files (verified PNG binaries are exempt).
 - Regenerate datasets with `uv run eval-lab build-datasets`; never hand-edit the JSON. A dataset change needs a version bump and a fresh `MANIFEST.json`.
-- Run `uv run pytest -q`, `uv run eval-lab run` and `uv run eval-lab prove-gates` before proposing a change.
+- Run `uv run pytest -q`, `uv run eval-lab run`, `uv run eval-lab prove-gates` and `uv run eval-lab document-assistant` before proposing a change.
