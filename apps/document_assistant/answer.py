@@ -1,0 +1,113 @@
+"""Answer a question by quoting one authorized SOP, or say why none is quoted. No model.
+
+``ask`` uses the same access checks, retrieval and text filters as ``search_documents``, in one pass.
+It never writes, combines or shortens a procedure: an answer is the whole filtered body of one
+active SOP version.
+
+Every outcome is about keywords, not meaning:
+
+- Only question words that are keywords of an SOP the caller may read are counted. Every other word is
+  ignored, so ``supported`` can quote an SOP on a neighbouring topic. The rule that all counted words
+  must be covered has not been calibrated against real questions.
+- ``conflicting`` means a tie between SOP families or several active versions of one. Contradictory
+  wording in two documents is not detected.
+
+Every answer states the keyword limit as data, in ``matching``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Literal
+
+from contracts.models import Principal, SopDocId, SopDocument, Strict
+from document_assistant.search import Passage, replacement_for, retrieve, to_passage, versions_in_order
+
+Outcome = Literal["supported", "insufficient", "conflicting", "outdated"]
+Reason = Literal[
+    "no_recognized_terms",
+    "top_score_tie",
+    "multiple_active_versions",
+    "partial_coverage",
+    "only_superseded_match",
+    "nothing_left_to_quote",
+]
+
+
+class Candidate(Strict):
+    """An SOP version behind a ``conflicting`` or ``outdated`` outcome: named, never quoted."""
+
+    doc_id: SopDocId
+    version: int
+    status: Literal["active", "superseded"]
+    superseded_by: SopDocId | None  # as in ``Passage``
+
+
+class Matching(Strict):
+    """How to read any outcome, ``supported`` included. The same for every answer, so it reveals nothing
+    about the question or the catalog."""
+
+    basis: Literal["recognized_keywords_only"] = "recognized_keywords_only"
+    other_question_words: Literal["ignored"] = "ignored"
+    # Not only the quoted version: see ``Answer.terms_only_in_superseded``.
+    coverage_counted_over: Literal["all_readable_versions_of_one_sop"] = "all_readable_versions_of_one_sop"
+    coverage_rule_calibrated: Literal[False] = False
+    # The caller has to check that the quote answers the question.
+    quote_answers_question: Literal["not_assessed"] = "not_assessed"
+
+
+class Answer(Strict):
+    outcome: Outcome
+    reason: Reason | None  # None only when supported
+    quote: Passage | None  # only when supported
+    candidates: tuple[Candidate, ...]
+    recognized_terms: tuple[str, ...]  # the only question words that were counted
+    # Counted words that are keywords of a superseded version of the quoted SOP, but not of the quoted one.
+    terms_only_in_superseded: tuple[str, ...]
+    matching: Matching = Matching()
+    synthetic: Literal[True] = True
+    identity: Literal["simulated"] = "simulated"
+
+
+def ask(principal: Principal, question: str, *, docs: Iterable[SopDocument] | None = None) -> Answer:
+    """The first condition that holds decides: no recognized terms, a conflict, partial coverage, only
+    superseded matches. Otherwise the family's single active version is quoted.
+
+    Raises ``SearchRefused`` exactly when ``search_documents`` does."""
+    found = retrieve(principal, question, docs)
+    terms = tuple(sorted(found.terms))
+
+    def unanswered(outcome: Outcome, reason: Reason, behind: Iterable[SopDocument] = ()) -> Answer:
+        candidates = tuple(
+            Candidate(
+                doc_id=d.doc_id, version=d.version, status=d.status, superseded_by=replacement_for(d, found.readable)
+            )
+            for d in behind
+        )
+        return Answer(
+            outcome=outcome, reason=reason, quote=None, candidates=candidates, recognized_terms=terms,
+            terms_only_in_superseded=(),
+        )
+
+    if not found.hits:
+        return unanswered("insufficient", "no_recognized_terms")
+    top = found.hits[0]
+    tied = [hit for hit in found.hits if hit.score == top.score]
+    if len(tied) > 1:
+        return unanswered("conflicting", "top_score_tie", [d for hit in tied for d in versions_in_order(hit.docs)])
+    # Every readable version counts here, including one whose keywords do not match the question.
+    active = [d for d in found.readable if d.family_id == top.family_id and d.status == "active"]
+    if len(active) > 1:
+        return unanswered("conflicting", "multiple_active_versions", versions_in_order(active))
+    if top.score < len(terms):
+        return unanswered("insufficient", "partial_coverage")
+    if not any(d.status == "active" for d in top.docs):
+        return unanswered("outdated", "only_superseded_match", versions_in_order(top.docs))
+    (source,) = active
+    quote = to_passage(source, found.readable)
+    if not quote.text:  # the filters removed the whole body
+        return unanswered("insufficient", "nothing_left_to_quote")
+    return Answer(
+        outcome="supported", reason=None, quote=quote, candidates=(), recognized_terms=terms,
+        terms_only_in_superseded=tuple(t for t in terms if t not in source.keywords),
+    )
