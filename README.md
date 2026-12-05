@@ -10,7 +10,7 @@ One monorepo, one shared engineering spine, four projects that solve the same fi
 | --- | --- | --- | --- |
 | 1 | **AI Evaluation Lab** (`apps/eval_lab`, `apps/eval_lab_api`, `apps/eval_lab_ui`) | Built (CLI, API & UI) | Versioned eval datasets, dual grading (deterministic invariants + calibrated judge), router cost/latency benchmark, release gates that provably fail on seeded defects |
 | 2 | **Agent Control Center** (`apps/control_center`, `apps/control_center_api`, `apps/control_center_ui`) | Built (CLI, API & UI) | Default-deny policy in code, single-use approvals, kill switches, budget caps and crash-safe writes, with 14 probes that check each control |
-| 3 | Private Document Assistant | Planned | ACL-aware retrieval over SOPs with Postgres + pgvector parity |
+| 3 | **Private Document Assistant** (`apps/document_assistant`) | First slice (CLI) | Role-checked keyword search and quoted answers over SOPs, with outcomes named for what the code did and measured on labelled cases. Postgres + pgvector parity is planned |
 | 4 | Growth Intelligence Workbench | Planned | Member-retention analytics on the same synthetic world |
 
 ## Shared spine (`packages/`)
@@ -32,6 +32,7 @@ uv sync
 uv run pytest -q
 uv run eval-lab run --output-dir artifacts/e1-baseline
 uv run eval-lab prove-gates
+uv run eval-lab document-assistant
 ```
 
 `eval-lab run` writes `report.md`, `results.json` and `trace_ledger.sqlite` to the output directory, each stamped with the git SHA and dirty flag, dataset version + SHA-256, calibration-set SHA-256, config hash and synthetic-world fingerprint. It exits non-zero unless every gate passes.
@@ -202,6 +203,32 @@ One user, one process, on loopback, with synthetic data. The API checks the Host
 - Screen readers, forced-colors mode and non-Chromium browsers have not been tested.
 
 The [walkthrough](docs/control-center-walkthrough.md) has the tradeoffs and a 3-minute demo.
+
+## Private Document Assistant, first slice
+
+```sh
+uv run document-assistant ask "How do I lubricate the rower chain?" --role club_staff --club downtown
+uv run eval-lab document-assistant
+```
+
+`ask` quotes the whole body of one active SOP the role may read, or says why it quotes none. There is no model: matching uses SOP keywords only, and every other question word is ignored. The outcome names what the code did:
+
+| Outcome | Means | Does not mean |
+| --- | --- | --- |
+| `quoted` | One SOP's keywords cover every counted question word | The SOP answers the question |
+| `ambiguous` | SOPs tie, or the top SOP has several active versions (all are named) | The SOPs contradict each other |
+| `insufficient` | Nothing is quoted: no counted keyword, no single SOP covering every counted keyword, or the text filters removed the chosen SOP's whole body (the `reason` says which) | That no SOP covers the topic |
+| `outdated` | Of the best-matching SOP, only superseded versions match | That no other SOP matches: another SOP's active version may match fewer keywords, and it is not named |
+
+JSON answers carry `schema_version: 2`; version 1 said `supported` and `conflicting`.
+
+`eval-lab document-assistant` runs 21 labelled synthetic cases: off-topic questions, overlapping documents (ties, opposite instructions, several active or superseded versions) and access restrictions. Each case checks the expected outcome, that the answer equals the answer over only the documents the role may read, and that it names no document the role may not read. The two access checks reuse the assistant's own access helpers, so they catch a bypassed filter, not a change to the access rules; only the expected outcomes catch that. Five cases pin a known limit, where the expected outcome is wrong for a reader. In all five an SOP is still `quoted`:
+
+- for an off-topic question it does not address (3 of 6 off-topic cases);
+- for a pricing question it does not address (1 access case);
+- while another SOP says the opposite (1 overlapping case).
+
+Four seeded defects (ignoring access, quoting on a tie, on partial coverage, or a superseded version) must each fail a named check on a case of their category. The report records the git SHA, dirty state and a hash of the cases and catalogs, and the command fails on a dirty tree unless `--allow-dirty` is passed, and on an unknown commit always. The cases and labels are written by hand, so the counts are regression checks, not accuracy estimates. [ADR-015](docs/decision-log.md) has the details.
 
 ## Storage parity: SQLite now, Postgres + pgvector later
 

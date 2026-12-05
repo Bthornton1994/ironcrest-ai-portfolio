@@ -17,7 +17,10 @@ REASONS: dict[Reason, str] = {
     "nothing_left_to_quote": "the text filters removed the whole body of the matching SOP.",
     "top_score_tie": "different SOPs match equally well. Their wording was not compared.",
     "multiple_active_versions": "the matching SOP has several active versions. Their wording was not compared.",
-    "only_superseded_match": "no active version matches, so no procedure is quoted.",
+    "only_superseded_match": (
+        "only superseded versions of the best-matching SOP match, so no procedure is quoted. "
+        "Other SOPs that match fewer keywords are not named."
+    ),
 }
 
 
@@ -63,7 +66,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
-def _support(quote: Passage, only_in_superseded: tuple[str, ...]) -> str:
+def _coverage(quote: Passage, only_in_superseded: tuple[str, ...]) -> str:
     """Coverage is counted over all readable versions of an SOP, but only the active one is quoted."""
     if not only_in_superseded:
         return f"every matched keyword is a keyword of the cited version, {quote.doc_id}."
@@ -77,8 +80,8 @@ def _support(quote: Passage, only_in_superseded: tuple[str, ...]) -> str:
 def _print_answer(answer: Answer) -> None:
     print(BANNER)
     if answer.quote is not None:
-        support = _support(answer.quote, answer.terms_only_in_superseded)
-        print(f"\nSUPPORTED: {support} Check that the quote answers the question.")
+        coverage = _coverage(answer.quote, answer.terms_only_in_superseded)
+        print(f"\nQUOTED: {coverage} Check that the quote answers the question.")
     elif answer.reason is not None:
         print(f"\n{answer.outcome.upper()}: {REASONS[answer.reason]}")
     if answer.recognized_terms:
