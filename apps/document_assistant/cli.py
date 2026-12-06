@@ -16,7 +16,9 @@ REASONS: dict[Reason, str] = {
     "partial_coverage": "no single SOP you may read covers every matched keyword.",
     "nothing_left_to_quote": "the text filters removed the whole body of the matching SOP.",
     "top_score_tie": "different SOPs match equally well. Their wording was not compared.",
-    "multiple_active_versions": "the matching SOP has several active versions. Their wording was not compared.",
+    "multiple_active_versions": (
+        "the best-matching SOP has several active versions. Their wording was not compared."
+    ),
     "only_superseded_match": (
         "only superseded versions of the best-matching SOP match, so no procedure is quoted. "
         "Other SOPs that match fewer keywords are not named."

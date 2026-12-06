@@ -308,7 +308,8 @@ def case_set_sha256() -> str:
 
 def report(*, allow_dirty: bool = False) -> dict[str, Any]:
     """``passed`` is the evaluation result. ``provenance_problems`` lists why the report cannot be tied to
-    one clean commit; any problem fails the CLI unless dirty trees are allowed, as ``eval-lab run`` does."""
+    one clean commit, and any listed problem fails the CLI. ``allow_dirty`` (the CLI's ``--allow-dirty``, as
+    in ``eval-lab run``) only leaves out the dirty-tree problem; an unknown commit is always listed."""
     control = evaluate()
     proofs = []
     for defect, (category, checks) in SEEDED_DEFECTS.items():
