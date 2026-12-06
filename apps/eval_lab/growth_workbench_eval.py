@@ -52,9 +52,10 @@ MEASUREMENT_LIMITS: tuple[str, ...] = (
     "Counts on the generated members were recorded from the implementation and checked only for scope.",
     "Known-limit cases expect behaviour that is wrong for a reader. Passing them means the behaviour is "
     "unchanged, not that it is right.",
-    "The scope check uses the same club rule as the workbench (Principal.may_access_club, or the one "
-    "target club). It catches a workbench that bypasses that rule, not a change to the rule itself; only "
-    "the hand-written expected results catch that.",
+    "The scope check uses the same club rule as the workbench (Principal.may_access_club, narrowed to the "
+    "target club when one is given; a forbidden target club leaves nothing in scope). It catches a "
+    "workbench that bypasses that rule, not a change to the rule itself; only the hand-written expected "
+    "results catch that.",
     "The personal-data check uses the same patterns as the filter (policy_guard.find_pii), so a value "
     "the patterns miss is missed by both. Injection is checked only for the seeded marker strings.",
     "Access is checked against the datasets in this file only, and covers what is returned, not timing.",
@@ -196,10 +197,14 @@ def _real(case: GrowthCase, members: tuple[MemberRecord, ...]) -> SummaryRespons
 
 
 def _in_scope(case: GrowthCase, member: MemberRecord) -> bool:
+    """The workbench's rule: the caller may read the club, narrowed to the target club when one is given.
+    A forbidden target club leaves nothing in scope, so every record counts as out of scope."""
     club = member.__dict__.get("club_id")
-    if case.target_club is not None:
-        return club == case.target_club
-    return type(club) is str and _principal(case).may_access_club(club)
+    return (
+        type(club) is str
+        and _principal(case).may_access_club(club)
+        and (case.target_club is None or club == case.target_club)
+    )
 
 
 def _defective(defect: Defect) -> Runner:

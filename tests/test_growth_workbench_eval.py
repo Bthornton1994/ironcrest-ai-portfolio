@@ -76,3 +76,24 @@ def test_cli_writes_the_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(gw, "git_state", lambda: ("b" * 40, True))
     assert main(["growth-workbench", "--output-dir", ""]) == 1
     assert "GROWTH WORKBENCH EVAL FAILED" in capsys.readouterr().out
+
+
+def test_a_forbidden_target_club_leaves_nothing_in_scope() -> None:
+    """A refused request reads nothing, so every record, the forbidden club's included, must stay unnamed."""
+    data = gw.datasets()
+    forbidden = [c for c in gw.CASES if c.case_id in ("GW-CS-03", "GW-RG-04")]
+    assert len(forbidden) == 2
+    for case in forbidden:
+        members = data[case.dataset]
+        assert case.target_club is not None and case.target_club != case.club
+        assert not any(gw._in_scope(case, m) for m in members)
+        markers = gw._out_of_scope_markers(case, members)
+        target_ids = [m.member_id for m in members if m.club_id == case.target_club]
+        assert target_ids and set(target_ids) <= set(markers)
+    # Compliance may read any club, so its target club is in scope and the rest is not.
+    allowed = next(c for c in gw.CASES if c.case_id == "GW-CS-07")
+    members = data[allowed.dataset]
+    assert {m.club_id for m in members if gw._in_scope(allowed, m)} == {"harbor"}
+    # A club that is not a plain str is never in scope.
+    odd = gw.MemberRecord.model_construct(**{**members[0].__dict__, "club_id": object()})
+    assert not gw._in_scope(allowed, odd)

@@ -2,7 +2,7 @@
 
 The host supplies the ``Principal``; nothing here authenticates it. Every refusal is decided from the
 principal and the request alone, before any member record is read, except ``invalid_dataset``, which
-only an in-scope record can cause. Records of clubs outside the caller's scope are dropped before
+only an in-scope record, or a source that is a string or mapping rather than records, can cause. Records of clubs outside the caller's scope are dropped before
 validation, scoring, ranking or note handling, so adding, changing or corrupting them cannot change
 what this caller gets back. That covers what is returned, not how long it takes.
 
@@ -27,7 +27,7 @@ from pydantic import ValidationError
 
 from contracts.models import CLUB_IDS, ROLES, ClubId, Principal, Role, Strict
 from policy_guard import quarantine_untrusted, redact_pii
-from synthetic_data.retention import COHORTS, Cohort, MemberId, MemberRecord, Tier, generate_retention
+from synthetic_data.retention import COHORTS, Cohort, MemberId, MemberRecord, MemberStatus, Tier, generate_retention
 
 SCHEMA_VERSION = 1
 # Cohort rows with fewer members than this show no counts. Totals are still shown, so a reader who
@@ -38,8 +38,10 @@ METHOD = (
     "Fixed rules on synthetic data, not a trained model. Risk points: visits in the last 4 weeks at most "
     "half of the 4 weeks before +30; no visit for 21+ days +30 (14-20 days +15); 2+ failed payments in 90 "
     "days +25 (one +10); under 3 months of tenure +10; frozen +5; capped at 100. High is 60+, medium 30-59. "
-    "Visits at other clubs and notes are not counted. Actions are suggestions for a person to approve; "
-    "their effect on retention is not measured."
+    "Actions, first match wins: under 30 points no action; any failed payment in 90 days billing grace "
+    "reminder; active, no visit for 21+ days and 12+ months of tenure freeze offer; otherwise manager "
+    "check-in. Visits at other clubs and notes are not counted. Actions are suggestions for a person to "
+    "approve; their effect on retention is not measured."
 )
 
 RefusalCode = Literal["invalid_principal", "invalid_club", "role_not_allowed", "forbidden_club_scope", "invalid_dataset"]
@@ -48,7 +50,7 @@ Band = Literal["high", "medium", "low"]
 Action = Literal["manager_check_in", "billing_grace_reminder", "freeze_offer", "no_action"]
 BANDS: tuple[Band, ...] = ("high", "medium", "low")
 ACTIONS: tuple[Action, ...] = ("manager_check_in", "billing_grace_reminder", "freeze_offer", "no_action")
-STATUSES = ("active", "frozen", "cancelled")
+STATUSES: tuple[MemberStatus, ...] = ("active", "frozen", "cancelled")
 QUEUE_ROLES: tuple[Role, ...] = ("club_manager", "corporate_compliance")
 
 
@@ -129,13 +131,21 @@ def scope_for(principal: object, target_club: object, *, member_level: bool) -> 
     return (home,)
 
 
+def _club_in(club_id: object, clubs: tuple[ClubId, ...]) -> bool:
+    return type(club_id) is str and club_id in clubs
+
+
 def _scoped_members(members: Iterable[MemberRecord] | None, clubs: tuple[ClubId, ...]) -> list[MemberRecord]:
     """The in-scope records, validated. Only these can make the data invalid: a fault in any other
     record must not be visible to this caller. Objects that are not ``MemberRecord`` are skipped for
-    every caller, since their club cannot be trusted."""
+    every caller, since their club cannot be trusted, and so are records whose club is not a plain
+    ``str``: only a ``str`` is compared with the scope, so no custom equality can let a record in."""
     source = generate_retention() if members is None else members
+    # A string or mapping is iterable but is not a collection of records.
+    if isinstance(source, (str, bytes, bytearray, dict)):
+        raise GrowthRefused("invalid_dataset")
     try:
-        candidates = [m for m in source if type(m) is MemberRecord and m.__dict__.get("club_id") in clubs]
+        candidates = [m for m in source if type(m) is MemberRecord and _club_in(m.__dict__.get("club_id"), clubs)]
     except TypeError:
         raise GrowthRefused("invalid_dataset") from None
     try:
@@ -162,7 +172,7 @@ class SummaryResponse(Strict):
     schema_version: Literal[1] = SCHEMA_VERSION
     scope_clubs: tuple[ClubId, ...]
     members: int
-    by_status: dict[str, int]
+    by_status: dict[MemberStatus, int]
     risk_bands: dict[Band, int]  # members not cancelled
     suggested_actions: dict[Action, int]  # members not cancelled
     cohorts: tuple[CohortRow, ...]

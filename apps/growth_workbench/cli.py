@@ -59,10 +59,12 @@ def cmd_queue(args: argparse.Namespace) -> int:
     for e in result.entries:
         print(f"\n{e.member_id} ({e.club_id}, {e.tier}) risk {e.risk_score} {e.risk_band.upper()}: {e.suggested_action}")
         print(f"  signals: {', '.join(e.signals)}")
-        if e.note is not None:
-            print(f"  note: {e.note}" if e.note else "  note: nothing left after filtering")
-            if not e.note_verbatim:
-                print(f"  (Note not verbatim: {_note_changes(e)})")
+        if e.note:
+            print(f"  note: {e.note}")
+        elif e.note is not None and not e.note_verbatim:  # an empty source note is not shown
+            print("  note: nothing left after filtering")
+        if e.note is not None and not e.note_verbatim:
+            print(f"  (Note not verbatim: {_note_changes(e)})")
     print(f"\n{METHOD}")
     return 0
 
