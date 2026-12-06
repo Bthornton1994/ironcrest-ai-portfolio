@@ -13,6 +13,26 @@ One monorepo, one shared engineering spine, four projects that solve the same fi
 | 3 | **Private Document Assistant** (`apps/document_assistant`) | First slice (CLI) | Role-checked keyword search and quoted answers over SOPs, with outcomes named for what the code did and measured on labelled cases. Postgres + pgvector parity is planned |
 | 4 | **Growth Intelligence Workbench** (`apps/growth_workbench`) | First slice (CLI) | Role- and club-scoped retention summary and review queue over synthetic members, with fixed, disclosed risk rules, filtered notes and every action left to a person, measured on labelled cases |
 
+## 2-minute tour
+
+**The problem.** An operator wants AI to answer staff questions, file work orders, search procedures and flag members at risk of leaving. Each of those can leak data across roles or clubs, act twice, quote an outdated procedure or act without a person. This portfolio builds each one so those failures are blocked in code, then shows that the checks fail when a rule is broken.
+
+**One spine, four projects.** All four use the same strict contracts, the same trusted principal (role and club) checked in code rather than in a prompt, the same injection quarantine and personal-data redaction, and reports stamped with the git commit and dirty flag.
+
+**The proofs.** Each command below runs offline in CI on pushes and pull requests to `main`, and exits non-zero on any failure:
+
+| Command | What it shows |
+| --- | --- |
+| `uv run eval-lab run` | 48 cases over four model tiers pass five release gates |
+| `uv run eval-lab prove-gates` | 7 seeded defects each fail the gate they target |
+| `uv run control-center prove-controls` | 14 probes (one clean run, 13 attacks or failures), 100 checks |
+| `uv run eval-lab document-assistant` | 21 labelled cases pass, 5 of them pinned known limits; 4 seeded defects are caught |
+| `uv run eval-lab growth-workbench` | 21 labelled cases pass, 1 of them a pinned known limit; 4 seeded defects are caught |
+
+**What it does not claim.** The data is synthetic, no live model is called, latency and cost are simulated, and everything runs locally. The cases and labels were written by the author, so the counts catch regressions; they are not accuracy estimates.
+
+**Walkthroughs**, each with tradeoffs, limits and a short demo: [Eval Lab](docs/eval-lab-walkthrough.md), [Control Center](docs/control-center-walkthrough.md), [Document Assistant](docs/document-assistant-walkthrough.md), [Growth Workbench](docs/growth-workbench-walkthrough.md).
+
 ## Shared spine (`packages/`)
 
 | Package | Responsibility |
@@ -231,6 +251,8 @@ JSON answers carry `schema_version: 2`; version 1 said `supported` and `conflict
 
 Four seeded defects (ignoring access, quoting on a tie, on partial coverage, or a superseded version) must each fail a named check on a case of their category. The report records the git SHA, dirty state and a hash of the cases and catalogs, and the command fails on a dirty tree unless `--allow-dirty` is passed, and on an unknown commit always. The cases and labels are written by hand, so the counts are regression checks, not accuracy estimates. [ADR-015](docs/decision-log.md) has the details.
 
+The [walkthrough](docs/document-assistant-walkthrough.md) has the tradeoffs and a 2-minute demo.
+
 ## Growth Intelligence Workbench, first slice
 
 ```sh
@@ -253,6 +275,8 @@ Risk is a fixed points rule, printed with every result, not a trained model: vis
 
 `eval-lab growth-workbench` runs 21 labelled synthetic cases in four categories (club scope, role gate, note sanitization, risk ranking). Each checks its expected result, that the output equals the output over only the in-scope records, that it names no out-of-scope member, and that it carries no raw personal data or seeded injection text. One case pins a known limit: visits at other clubs are not counted, so a member who trains elsewhere is flagged inactive and offered a freeze, while a new member who never came scores low and is not queued. Four seeded defects (scope disabled, role gate disabled, raw notes, inverted ranking) must each fail a named check on a case of their category. The report records the git SHA, dirty state, `allow_dirty` and a hash of the cases and datasets; it fails on a dirty tree unless `--allow-dirty` is passed, and on an unknown commit always. The rules and the effect of any action on retention are not measured: no churn prediction or uplift is claimed. [ADR-016](docs/decision-log.md) has the details.
 
+The [walkthrough](docs/growth-workbench-walkthrough.md) has the tradeoffs and a 2-minute demo.
+
 ## Storage parity: SQLite now, Postgres + pgvector later
 
 Projects 1 and 2 run on SQLite. `infra/postgres/schema.sql` and `infra/docker-compose.yml` are **parity templates**: they describe the Postgres 16 + pgvector schema the later projects target, mirroring the SQLite ledger tables. They have **not** been executed — Docker and `psql` are not part of the toolchain for either project, and no test touches them. Treat them as reviewed design, not verified infrastructure.
@@ -261,6 +285,8 @@ Projects 1 and 2 run on SQLite. `infra/postgres/schema.sql` and `infra/docker-co
 
 - [Eval Lab walkthrough](docs/eval-lab-walkthrough.md)
 - [Control Center walkthrough](docs/control-center-walkthrough.md)
+- [Document Assistant walkthrough](docs/document-assistant-walkthrough.md)
+- [Growth Workbench walkthrough](docs/growth-workbench-walkthrough.md)
 - [Discovery and scoping brief](docs/discovery-and-scoping-brief.md)
 - [Decision log](docs/decision-log.md)
 - [Agent rules](AGENTS.md)
