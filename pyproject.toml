@@ -12,6 +12,7 @@ eval-lab-api = "eval_lab_api.server:main"
 control-center = "control_center.cli:main"
 control-center-api = "control_center_api.server:main"
 document-assistant = "document_assistant.cli:main"
+growth-workbench = "growth_workbench.cli:main"
 
 [dependency-groups]
 dev = ["httpx>=0.27,<1", "pytest>=8"]
@@ -32,6 +33,7 @@ packages = [
   "apps/control_center",
   "apps/control_center_api",
   "apps/document_assistant",
+  "apps/growth_workbench",
 ]
 
 [tool.pytest.ini_options]

@@ -11,7 +11,7 @@ One monorepo, one shared engineering spine, four projects that solve the same fi
 | 1 | **AI Evaluation Lab** (`apps/eval_lab`, `apps/eval_lab_api`, `apps/eval_lab_ui`) | Built (CLI, API & UI) | Versioned eval datasets, dual grading (deterministic invariants + calibrated judge), router cost/latency benchmark, release gates that provably fail on seeded defects |
 | 2 | **Agent Control Center** (`apps/control_center`, `apps/control_center_api`, `apps/control_center_ui`) | Built (CLI, API & UI) | Default-deny policy in code, single-use approvals, kill switches, budget caps and crash-safe writes, with 14 probes that check each control |
 | 3 | **Private Document Assistant** (`apps/document_assistant`) | First slice (CLI) | Role-checked keyword search and quoted answers over SOPs, with outcomes named for what the code did and measured on labelled cases. Postgres + pgvector parity is planned |
-| 4 | Growth Intelligence Workbench | Planned | Member-retention analytics on the same synthetic world |
+| 4 | **Growth Intelligence Workbench** (`apps/growth_workbench`) | First slice (CLI) | Role- and club-scoped retention summary and review queue over synthetic members, with fixed, disclosed risk rules, filtered notes and every action left to a person, measured on labelled cases |
 
 ## Shared spine (`packages/`)
 
@@ -33,6 +33,7 @@ uv run pytest -q
 uv run eval-lab run --output-dir artifacts/e1-baseline
 uv run eval-lab prove-gates
 uv run eval-lab document-assistant
+uv run eval-lab growth-workbench
 ```
 
 `eval-lab run` writes `report.md`, `results.json` and `trace_ledger.sqlite` to the output directory, each stamped with the git SHA and dirty flag, dataset version + SHA-256, calibration-set SHA-256, config hash and synthetic-world fingerprint. It exits non-zero unless every gate passes.
@@ -48,11 +49,11 @@ uv run eval-lab document-assistant
 
 `gate_proof.json` carries the same provenance stamp. Every row, including the control, has `target_gate`, `target_gate_status`, `provenance_gate` and `provenance_match`; defect rows also list `cases_caught`.
 
-Provenance is strict by default: an unknown git SHA always blocks the provenance gate, and so does a dirty working tree. Commit first, or pass `--allow-dirty` to either command for local iteration; the artifacts then record `git_dirty: true` and `allow_dirty: true`.
+Provenance is strict by default: an unknown git SHA always blocks the provenance gate, and so does a dirty working tree. Commit first, or pass `--allow-dirty` to any `eval-lab` command for local iteration; the artifacts then record `git_dirty: true`, and those of `run`, `prove-gates` and `growth-workbench` also record `allow_dirty: true`.
 
 ### Eval Lab API & UI
 
-Also requires Node 24 and [pnpm](https://pnpm.io/) 10. Run the two `eval-lab` commands above first: the API reads their artifacts.
+Also requires Node 24 and [pnpm](https://pnpm.io/) 10. Run the `eval-lab run` and `eval-lab prove-gates` commands above first: the API reads their artifacts.
 
 ```sh
 uv run eval-lab-api
@@ -229,6 +230,28 @@ JSON answers carry `schema_version: 2`; version 1 said `supported` and `conflict
 - while another SOP says the opposite (1 overlapping case).
 
 Four seeded defects (ignoring access, quoting on a tie, on partial coverage, or a superseded version) must each fail a named check on a case of their category. The report records the git SHA, dirty state and a hash of the cases and catalogs, and the command fails on a dirty tree unless `--allow-dirty` is passed, and on an unknown commit always. The cases and labels are written by hand, so the counts are regression checks, not accuracy estimates. [ADR-015](docs/decision-log.md) has the details.
+
+## Growth Intelligence Workbench, first slice
+
+```sh
+uv run growth-workbench summary --role club_manager --club downtown
+uv run growth-workbench queue --role club_manager --club downtown
+uv run eval-lab growth-workbench
+```
+
+90 synthetic members (30 per club) with tier, join cohort, tenure, status, visits in the last two 4-week windows, days since the last visit, failed payments and an optional staff note. The data has its own seed (`synthetic_data/retention.py`); the E1 world and its fingerprint are unchanged.
+
+| Role | `summary` (counts, no member named) | `queue` (members to review) |
+| --- | --- | --- |
+| `club_staff` | own club | refused: `role_not_allowed` |
+| `club_manager` | own club | own club |
+| `corporate_compliance` | every club, or one with `--target-club` | every club, or one, read-only |
+
+Role and club are simulated and taken as given. A refusal prints one fixed code (`invalid_principal`, `invalid_club`, `role_not_allowed`, `forbidden_club_scope`, `invalid_dataset`) and exits 2, decided before any member record is read, except `invalid_dataset`, which only an in-scope record can cause. Other clubs' records are dropped before validation, scoring or note handling, so adding, changing or corrupting them cannot change what a caller gets back.
+
+Risk is a fixed points rule, printed with every result, not a trained model: visits halved +30, no visit for 21+ days +30 (14-20 days +15), two or more failed payments +25 (one +10), under 3 months of tenure +10, frozen +5. High is 60+, medium 30-59. Each queued member gets one suggested action, by the first rule that matches: any failed payment in 90 days `billing_grace_reminder`; active, no visit for 21+ days and 12+ months of tenure `freeze_offer`; otherwise `manager_check_in` (under 30 points is `no_action` and is not queued). Every suggestion carries `human_approval_required: true`; the workbench sends and changes nothing (`external_actions_taken: 0`). Notes are never scored; a shown note goes through the shared injection quarantine and personal-data redaction first, and says when it was changed. Summary cohort rows with fewer than 5 members show no counts. This only keeps small groups out of sight: totals are still shown, so a single hidden row can be worked out by subtracting the other rows from the totals.
+
+`eval-lab growth-workbench` runs 21 labelled synthetic cases in four categories (club scope, role gate, note sanitization, risk ranking). Each checks its expected result, that the output equals the output over only the in-scope records, that it names no out-of-scope member, and that it carries no raw personal data or seeded injection text. One case pins a known limit: visits at other clubs are not counted, so a member who trains elsewhere is flagged inactive and offered a freeze, while a new member who never came scores low and is not queued. Four seeded defects (scope disabled, role gate disabled, raw notes, inverted ranking) must each fail a named check on a case of their category. The report records the git SHA, dirty state, `allow_dirty` and a hash of the cases and datasets; it fails on a dirty tree unless `--allow-dirty` is passed, and on an unknown commit always. The rules and the effect of any action on retention are not measured: no churn prediction or uplift is claimed. [ADR-016](docs/decision-log.md) has the details.
 
 ## Storage parity: SQLite now, Postgres + pgvector later
 
