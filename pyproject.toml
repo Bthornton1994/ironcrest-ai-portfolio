@@ -19,6 +19,7 @@ control-center-api = "control_center_api.server:main"
 document-assistant = "document_assistant.cli:main"
 growth-workbench = "growth_workbench.cli:main"
 mcp-gateway = "mcp_gateway.cli:main"
+live-redteam = "live_redteam.runner:main"
 
 [dependency-groups]
 dev = ["httpx>=0.27,<1", "pytest>=8"]
@@ -41,6 +42,7 @@ packages = [
   "apps/document_assistant",
   "apps/growth_workbench",
   "apps/mcp_gateway",
+  "apps/live_redteam",
 ]
 
 [tool.pytest.ini_options]
