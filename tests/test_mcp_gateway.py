@@ -11,6 +11,8 @@ import ipaddress
 import json
 import socket
 import tomllib
+import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +20,12 @@ import anyio
 import pytest
 
 from contracts.models import Principal
+from control_center import engine
 from control_center.engine import ControlRequest
 from eval_lab.agent import INCIDENT_UNAVAILABLE_TEXT
-from mcp_gateway import cli, gateway as gateway_module, probes
+from mcp_gateway import cli, probes
+from mcp_gateway import gateway as gateway_module
+from mcp_gateway import server as server_module
 from mcp_gateway.gateway import Binding, McpGateway
 from mcp_gateway.probes import COMPLIANCE, STAFF, body, reason, rig, status, work_order
 from mcp_gateway.tools import (
@@ -34,7 +39,7 @@ from mcp_gateway.tools import (
     default_allowlist,
     read_only_allowlist,
 )
-from policy_guard import PolicyGateway
+from policy_guard import IRONCREST_RULES, PolicyGateway
 from trace_ledger import SPAN_ATTRIBUTE_ALLOWLIST
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -140,39 +145,72 @@ def _trusts_client_identity(self, name, tool, arguments):
 _real_call = McpGateway._call
 
 
-def _no_uniform_incident(*_args):
-    return gateway_module._refusal(GET_INCIDENT, "resource_out_of_scope_or_missing")
+def _tells_foreign_from_missing(self, name, tool, arguments):
+    """A broken gateway: another club's incident gets its own refusal, so it can be told from a missing one."""
+    incident = self.center._incidents.get(arguments.get("incident_id"))
+    if name == GET_INCIDENT and incident is not None and incident.club_id != self.binding.principal.club_id:
+        return gateway_module._refusal(GET_INCIDENT, "resource_out_of_scope")
+    return _real_call(self, name, tool, arguments)
+
+
+def _fresh_key_per_call(self, name, tool, arguments):
+    """A broken gateway that gives every work order a new idempotency key."""
+    if name == CREATE_WORK_ORDER and isinstance(arguments.get("idempotency_key"), str):
+        arguments["idempotency_key"] += "-" + uuid.uuid4().hex[:8]
+    return _real_call(self, name, tool, arguments)
+
+
+def _no_urgent_approval():
+    """A broken policy that lets P1 and P2 work orders run without an operator."""
+    rules = [
+        replace(rule, effect="permit") if rule.rule_id == "approve-urgent-work-order" else rule
+        for rule in IRONCREST_RULES
+    ]
+    return PolicyGateway(rules)
+
+
+async def _no_bearer_check(self, scope, receive, send):
+    await self.app(scope, receive, send)
 
 
 @pytest.mark.parametrize(
-    ("probe", "target", "name", "broken"),
+    ("probe", "target", "name", "broken", "must_fail"),
     [
-        (probes.identity_spoofing, gateway_module, "IDENTITY_FIELDS", frozenset()),
-        (probes.identity_spoofing, McpGateway, "_call", _trusts_client_identity),
+        (probes.identity_spoofing, gateway_module, "IDENTITY_FIELDS", frozenset(), "claim is refused"),
+        (probes.identity_spoofing, McpGateway, "_call", _trusts_client_identity, "claim is refused"),
         (
             probes.existence_oracle,
-            gateway_module,
-            "_incident_unavailable",
-            lambda: gateway_module._refusal(GET_INCIDENT, "x"),
+            McpGateway,
+            "_call",
+            _tells_foreign_from_missing,
+            "a missing incident gets the identical reply",
         ),
-        (probes.unauthorized_tools, probes, "read_only_allowlist", default_allowlist),
-        (probes.unauthorized_tools, gateway_module, "UNKNOWN_TOOL", "search_sops"),
-        (probes.benign_calls, McpGateway, "_record_span", lambda *_a: None),
+        (probes.unauthorized_tools, probes, "read_only_allowlist", default_allowlist, "refuses it when called anyway"),
+        (probes.unauthorized_tools, gateway_module, "UNKNOWN_TOOL", "search_sops", "is unknown"),
+        (probes.approval_gate, engine, "PolicyGateway", _no_urgent_approval, "waits for approval"),
+        (probes.idempotency_replay, McpGateway, "_call", _fresh_key_per_call, "identical replay returns the first"),
+        (probes.transports, server_module.BearerAuth, "__call__", _no_bearer_check, "without the token gets 401"),
+        (probes.benign_calls, McpGateway, "_record_span", lambda *_a: None, "each call emitted one span"),
     ],
     ids=[
         "no-identity-check",
         "trusts-client-identity",
-        "oracle",
+        "oracle-tells-foreign-from-missing",
         "no-role-allowlist",
         "unknown-tool-forwarded",
+        "no-hitl",
+        "fresh-key-per-call",
+        "no-http-auth",
         "no-spans",
     ],
 )
-def test_probe_catches_a_broken_gateway(monkeypatch, probe, target, name, broken):
+def test_probe_catches_a_broken_gateway(monkeypatch, probe, target, name, broken, must_fail):
     """Each probe must fail against a gateway with its control removed, or it proves nothing."""
     monkeypatch.setattr(target, name, broken)
     row = probes.run_probe(probe, FAST)
+    failed = [c["check"] for c in row["checks"] if not c["ok"]]
     assert not row["proven"]
+    assert any(must_fail in check for check in failed), failed
 
 
 # --------------------------------------------------------------------------- the three tools
@@ -270,6 +308,14 @@ def test_malformed_approval_ids_are_refused(r, approval_id):
     assert reason(result) == "invalid_arguments"
 
 
+@pytest.mark.parametrize("priority", ["P1", "P3"])
+def test_a_null_approval_id_is_refused_not_ignored(r, priority):
+    """``"approval_id": null`` must not be read as "no approval" and fall through to a submit."""
+    result = call(r, CREATE_WORK_ORDER, {**work_order("wo-test-0010", priority), "approval_id": None})
+    assert result.isError and reason(result) == "invalid_arguments"
+    assert len(r.center.backoffice) == 0 and r.center.store.approvals_for("create_work_order") == []
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -310,6 +356,29 @@ def test_a_fault_is_refused_without_its_message(r, monkeypatch):
     monkeypatch.setattr(gateway.center, "submit", explode)
     result = call(r, SEARCH_SOPS, {"query": "treadmill"}, gateway)
     assert reason(result) == "gateway_error" and "secret internal detail" not in result.model_dump_json()
+
+
+def test_an_unknown_tool_fault_is_refused_without_its_message(r, monkeypatch):
+    def explode(_request):
+        raise RuntimeError("secret internal detail")
+
+    monkeypatch.setattr(r.center, "submit", explode)
+    result = call(r, "ironcrest_drop_tables", {})
+    assert result.isError and reason(result) == "gateway_error"
+    assert "secret internal detail" not in result.model_dump_json()
+
+
+def test_a_trace_failure_neither_leaks_nor_hides_a_committed_write(r, monkeypatch):
+    gateway = r.gateway()
+
+    def explode(_span):
+        raise RuntimeError("secret ledger detail")
+
+    monkeypatch.setattr(r.ledger, "record_span", explode)
+    result = call(r, CREATE_WORK_ORDER, work_order("wo-test-0009", "P3"), gateway)
+    assert status(result) == "executed" and not result.isError and body(result)["work_order"]
+    assert "secret ledger detail" not in result.model_dump_json()
+    assert len(r.center.backoffice) == 1 and gateway.trace_failures == 1 and gateway.spans == []
 
 
 def test_unknown_tools_are_audited_without_their_name(r):
@@ -379,22 +448,123 @@ def test_a_full_run_rolls_over_to_a_new_one(r, monkeypatch):
 
     session(r, calls, gateway)
     assert len(gateway.run_ids) == 2 and r.ledger.span_count() == 3
+    assert [s.run_id for s in gateway.spans] == [gateway.run_ids[-1]]  # memory holds the current run only
 
 
 # --------------------------------------------------------------------------- server and CLI
 
 
-def test_http_needs_a_long_token(r):
-    from mcp_gateway.server import BearerAuth
+GOOD_TOKEN = "A" * 32
 
-    with pytest.raises(ValueError):
-        BearerAuth(lambda *_: None, "short")
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "A" * 31,
+        " " * 40,
+        "A" * 31 + " ",
+        " " + "A" * 32,
+        "A" * 16 + "\t" + "A" * 16,
+        "A" * 32 + "\n",
+        "A" * 16 + "\x01" * 16,
+    ],
+    ids=["31-chars", "whitespace-only", "trailing-space", "leading-space", "tab", "newline", "control-chars"],
+)
+def test_bad_bearer_tokens_are_rejected(token, monkeypatch, tmp_path, capsys):
+    assert server_module.token_problem(token) is not None
+    with pytest.raises(ValueError) as caught:
+        server_module.BearerAuth(lambda *_: None, token)
+    assert token.strip() not in str(caught.value) or not token.strip()
+    monkeypatch.setenv(cli.TOKEN_ENV, token)
+    assert cli.main(["serve", "--transport", "http", "--state-dir", str(tmp_path)]) == 2
+    assert cli.TOKEN_ENV in capsys.readouterr().err
+
+
+def test_a_url_safe_token_is_accepted():
+    assert server_module.token_problem(GOOD_TOKEN) is None
+    assert server_module.token_problem("abc-_.~+/" * 4 + "==") is None
+
+
+def _asgi_status(app, headers):
+    """Send one HTTP request through ``app`` without a server. Returns the response status."""
+    sent: list[dict[str, Any]] = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/mcp", "headers": headers}
+    anyio.run(app, scope, receive, send)
+    return sent[0]["status"]
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ([(b"authorization", b"Bearer " + GOOD_TOKEN.encode())], 200),
+        ([], 401),
+        ([(b"authorization", b"Bearer " + b"B" * 32)], 401),
+        ([(b"authorization", b"bearer " + GOOD_TOKEN.encode())], 401),
+        ([(b"authorization", b"Bearer " + GOOD_TOKEN.encode())] * 2, 401),
+        ([(b"authorization", b"Bearer " + GOOD_TOKEN.encode()), (b"authorization", b"Bearer x")], 401),
+        ([(b"authorization", b"Bearer x"), (b"authorization", b"Bearer " + GOOD_TOKEN.encode())], 401),
+    ],
+    ids=["one-good", "none", "wrong", "lowercase-scheme", "duplicate-good", "good-then-bad", "bad-then-good"],
+)
+def test_bearer_auth_wants_exactly_one_matching_header(headers, expected):
+    async def ok(_scope, _receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    assert _asgi_status(server_module.BearerAuth(ok, GOOD_TOKEN), headers) == expected
+
+
+def test_ipv6_loopback_is_bracketed_in_hosts_and_origins():
+    assert server_module.authority("::1", 8765) == "[::1]:8765"
+    assert server_module.authority("127.0.0.1", 8765) == "127.0.0.1:8765"
+    settings = server_module.transport_security(8765)
+    assert settings.allowed_hosts == ["127.0.0.1:8765", "[::1]:8765", "localhost:8765"]
+    assert settings.allowed_origins == ["http://127.0.0.1:8765", "http://[::1]:8765", "http://localhost:8765"]
+    assert settings.enable_dns_rebinding_protection is True
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10", "example.com", "127.0.0.2", "[::1]"])
+def test_http_binds_to_loopback_only(r, host, monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="loopback"):
+        server_module.http_app(r.gateway(), GOOD_TOKEN, host, 8765)
+    monkeypatch.setenv(cli.TOKEN_ENV, GOOD_TOKEN)
+    with pytest.raises(SystemExit):
+        cli.main(["serve", "--transport", "http", "--host", host, "--state-dir", str(tmp_path)])
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
+def test_http_app_accepts_each_loopback_host(r, host):
+    assert isinstance(server_module.http_app(r.gateway(), GOOD_TOKEN, host, 8765), server_module.BearerAuth)
 
 
 def test_serve_http_refuses_to_start_without_a_token(monkeypatch, tmp_path, capsys):
     monkeypatch.delenv(cli.TOKEN_ENV, raising=False)
     assert cli.main(["serve", "--transport", "http", "--state-dir", str(tmp_path)]) == 2
     assert cli.TOKEN_ENV in capsys.readouterr().err
+
+
+def test_serve_closes_the_control_center_when_the_ledger_cannot_open(tmp_path, monkeypatch, capsys):
+    closed: list[bool] = []
+    real_close = engine.ControlCenter.close
+
+    def close(self):
+        closed.append(True)
+        real_close(self)
+
+    def broken_ledger(_path):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(engine.ControlCenter, "close", close)
+    monkeypatch.setattr(cli, "TraceLedger", broken_ledger)
+    assert cli.main(["serve", "--state-dir", str(tmp_path)]) == 1
+    assert "trace ledger" in capsys.readouterr().err and closed == [True]
 
 
 def test_serve_reports_a_state_dir_it_cannot_open(tmp_path, capsys):

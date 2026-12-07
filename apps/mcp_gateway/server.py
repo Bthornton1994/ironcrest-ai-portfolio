@@ -4,12 +4,14 @@ The SDK's own input validation is off. It would answer a bad call with the calle
 and outside the gateway's checks and trace. The gateway validates every call itself.
 
 Over HTTP the client must present the bearer token the host configured. The token only lets the
-client in: what it may do is still the server's binding, never anything the client sends.
+client in: what it may do is still the server's binding, never anything the client sends. The
+token travels in plain text, so HTTP binds to a loopback interface only.
 """
 
 from __future__ import annotations
 
 import hmac
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -29,6 +31,33 @@ from mcp_gateway.tools import DESCRIPTIONS, INPUT_SCHEMAS
 
 SERVER_NAME = "ironcrest-mcp-gateway"
 MIN_TOKEN_CHARS = 32
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+# RFC 6750 token68: no whitespace or control characters, so what is configured is what is compared.
+_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+
+
+def token_problem(token: str) -> str | None:
+    """Why ``token`` cannot be the bearer token, or ``None``. Never repeats the token."""
+    if len(token) < MIN_TOKEN_CHARS:
+        return f"the bearer token must have at least {MIN_TOKEN_CHARS} characters"
+    if not _TOKEN.fullmatch(token):
+        return "the bearer token may hold only letters, digits and -._~+/ (and trailing =)"
+    return None
+
+
+def authority(host: str, port: int) -> str:
+    """``host:port`` as it appears in a Host header or URL, with IPv6 literals in brackets."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def transport_security(port: int) -> TransportSecuritySettings:
+    """Requests must name a loopback host and this port (DNS rebinding protection)."""
+    hosts = [authority(host, port) for host in LOOPBACK_HOSTS]
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=[f"http://{h}" for h in hosts],
+    )
 
 
 def build_server(gateway: McpGateway) -> Server[Any, Any]:
@@ -63,15 +92,17 @@ class BearerAuth:
     """Refuses any HTTP request without the configured bearer token, before MCP sees it."""
 
     def __init__(self, app: ASGIApp, token: str):
-        if len(token) < MIN_TOKEN_CHARS:
-            raise ValueError(f"the bearer token must have at least {MIN_TOKEN_CHARS} characters")
+        problem = token_problem(token)
+        if problem is not None:
+            raise ValueError(problem)
         self.app = app
         self._expected = f"Bearer {token}".encode()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
-            presented = dict(scope["headers"]).get(b"authorization", b"")
-            if not hmac.compare_digest(presented, self._expected):
+            # Exactly one Authorization header: with several, which one counts would depend on the parser.
+            presented = [value for name, value in scope["headers"] if name.lower() == b"authorization"]
+            if len(presented) != 1 or not hmac.compare_digest(presented[0], self._expected):
                 await send(
                     {
                         "type": "http.response.start",
@@ -85,17 +116,14 @@ class BearerAuth:
 
 
 def http_app(gateway: McpGateway, token: str, host: str, port: int) -> ASGIApp:
-    """A Streamable HTTP app at ``/mcp``. Requests must name this host and port (DNS rebinding)."""
-    hosts = sorted({f"{host}:{port}", f"127.0.0.1:{port}", f"localhost:{port}"})
+    """A Streamable HTTP app at ``/mcp``, for a server bound to ``host``, which must be loopback."""
+    if host not in LOOPBACK_HOSTS:
+        raise ValueError(f"HTTP binds to a loopback host only: {', '.join(LOOPBACK_HOSTS)}")
     manager = StreamableHTTPSessionManager(
         build_server(gateway),
         json_response=True,
         stateless=True,
-        security_settings=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=hosts,
-            allowed_origins=[f"http://{h}" for h in hosts],
-        ),
+        security_settings=transport_security(port),
     )
 
     class Endpoint:  # a class instance, so Starlette passes it the raw ASGI call

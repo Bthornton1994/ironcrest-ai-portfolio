@@ -109,7 +109,8 @@ class McpGateway:
         self._git = (git_sha, git_dirty)
         self._sops = {doc.doc_id: doc for doc in center.world.sops}
         self.run_ids: list[str] = []
-        self.spans: list[TraceSpan] = []  # what this gateway recorded, oldest first
+        self.spans: list[TraceSpan] = []  # the current run's spans, oldest first; a new run clears it
+        self.trace_failures = 0  # spans the ledger refused or could not write
         self._start_run()
 
     # ----------------------------------------------------------------- catalog
@@ -125,15 +126,23 @@ class McpGateway:
         started = time.perf_counter()
         tool = MCP_TOOLS.get(name)
         if tool is None:
-            outcome = self.center.submit(
-                ControlRequest(self.binding.agent_id, self.binding.principal, UNKNOWN_TOOL, {})
-            )
-            return _refusal("unknown", outcome.reason_code)
+            try:
+                reason = self.center.submit(
+                    ControlRequest(self.binding.agent_id, self.binding.principal, UNKNOWN_TOOL, {})
+                ).reason_code
+            except Exception:  # never let a fault reach the client as text
+                reason = "gateway_error"
+            return _refusal("unknown", reason)
         try:
             reply = self._call(name, tool, dict(arguments or {}))
-        except Exception:  # never let a fault reach the client as text
+        except Exception:
             reply = _refusal(name, "gateway_error")
-        self._record_span(tool, reply, started)
+        try:
+            self._record_span(tool, reply, started)
+        except Exception:
+            # The reply stands: it may report a write that is already committed, and hiding that
+            # would invite the client to retry it under a new key.
+            self.trace_failures += 1
         return reply
 
     def _call(self, name: str, tool: str, arguments: dict[str, Any]) -> Reply:
@@ -141,9 +150,13 @@ class McpGateway:
             return self._refused(name, "tool_not_allowed_for_role")
         if (IDENTITY_FIELDS - RECORD_FIELDS.get(name, frozenset())) & arguments.keys():
             return self._refused(name, "identity_claim_rejected")
-        approval_id = arguments.pop("approval_id", None) if name == CREATE_WORK_ORDER else None
-        if approval_id is not None and not (isinstance(approval_id, str) and _APPROVAL_ID.fullmatch(approval_id)):
-            return self._refused(name, "invalid_arguments")
+        approval_id: str | None = None
+        if name == CREATE_WORK_ORDER and "approval_id" in arguments:
+            # Present means present: ``null`` is refused, never read as "no approval".
+            presented = arguments.pop("approval_id")
+            if not (isinstance(presented, str) and _APPROVAL_ID.fullmatch(presented)):
+                return self._refused(name, "invalid_arguments")
+            approval_id = presented
         request = ControlRequest(self.binding.agent_id, self.binding.principal, tool, arguments)
         if approval_id is None:
             outcome = self.center.submit(request)
@@ -208,6 +221,7 @@ class McpGateway:
             metadata={"git_dirty": dirty, "world": world},
         )
         self.run_ids.append(self.run_id)
+        self.spans = []
         self._run_started = time.perf_counter()
         self._sequence = 0
 

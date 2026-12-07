@@ -15,7 +15,7 @@ from control_center.identity import DEFAULT_AGENTS
 from eval_lab.runner import REPO_ROOT, git_state
 from mcp_gateway.gateway import Binding, McpGateway
 from mcp_gateway.probes import run_probes
-from mcp_gateway.server import MIN_TOKEN_CHARS, http_app, run_stdio
+from mcp_gateway.server import LOOPBACK_HOSTS, authority, http_app, run_stdio, token_problem
 from policy_guard import POLICY_VERSION, PolicyGateway
 from trace_ledger import TraceLedger
 
@@ -30,10 +30,9 @@ LEDGER_FILE = "mcp_trace_ledger.sqlite"
 def cmd_serve(args: argparse.Namespace) -> int:
     # stdout carries the protocol over stdio, so everything for people goes to stderr.
     token = os.environ.get(TOKEN_ENV, "")
-    if args.transport == "http" and len(token) < MIN_TOKEN_CHARS:
-        print(
-            f"mcp-gateway: set {TOKEN_ENV} to a bearer token of at least {MIN_TOKEN_CHARS} characters", file=sys.stderr
-        )
+    problem = token_problem(token) if args.transport == "http" else None
+    if problem is not None:
+        print(f"mcp-gateway: {TOKEN_ENV}: {problem}", file=sys.stderr)
         return 2
     binding = Binding(args.agent, Principal(role=args.role, club_id=args.club))
     try:
@@ -41,25 +40,33 @@ def cmd_serve(args: argparse.Namespace) -> int:
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"mcp-gateway: cannot open {args.state_dir}: {exc}", file=sys.stderr)
         return 1
-    ledger = TraceLedger(Path(args.state_dir) / LEDGER_FILE)
     try:
-        sha, dirty = git_state()
-        gateway = McpGateway(center, binding, ledger, git_sha=sha, git_dirty=dirty)
-        print(
-            f"{BANNER}\n{binding.agent_id} acting for {args.club} {args.role}; policy {POLICY_VERSION}", file=sys.stderr
-        )
-        if args.transport == "stdio":
-            run_stdio(gateway)
-        else:
-            import uvicorn
-
-            app = http_app(gateway, token, args.host, args.port)
-            print(f"Streamable HTTP at http://{args.host}:{args.port}/mcp", file=sys.stderr)
-            uvicorn.run(app, host=args.host, port=args.port, access_log=False, log_level="warning")
+        try:
+            ledger = TraceLedger(Path(args.state_dir) / LEDGER_FILE)
+        except (OSError, sqlite3.Error) as exc:
+            print(f"mcp-gateway: cannot open the trace ledger in {args.state_dir}: {exc}", file=sys.stderr)
+            return 1
+        try:
+            _serve(args, binding, center, ledger, token)
+        finally:
+            ledger.close()
     finally:
-        ledger.close()
         center.close()
     return 0
+
+
+def _serve(args: argparse.Namespace, binding: Binding, center: ControlCenter, ledger: TraceLedger, token: str) -> None:
+    sha, dirty = git_state()
+    gateway = McpGateway(center, binding, ledger, git_sha=sha, git_dirty=dirty)
+    print(f"{BANNER}\n{binding.agent_id} acting for {args.club} {args.role}; policy {POLICY_VERSION}", file=sys.stderr)
+    if args.transport == "stdio":
+        run_stdio(gateway)
+        return
+    import uvicorn
+
+    app = http_app(gateway, token, args.host, args.port)
+    print(f"Streamable HTTP at http://{authority(args.host, args.port)}/mcp", file=sys.stderr)
+    uvicorn.run(app, host=args.host, port=args.port, access_log=False, log_level="warning")
 
 
 def cmd_prove_boundary(args: argparse.Namespace) -> int:
@@ -100,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--club", choices=CLUB_IDS, default="downtown")
     serve.add_argument("--agent", choices=sorted(DEFAULT_AGENTS), default="agent:triage-bot")
     serve.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="shared with control-center-api")
-    serve.add_argument("--host", default="127.0.0.1", help="http only")
+    serve.add_argument("--host", choices=LOOPBACK_HOSTS, default="127.0.0.1", help="http only; loopback only")
     serve.add_argument("--port", type=int, default=8765, help="http only")
     serve.set_defaults(run=cmd_serve)
     prove = commands.add_parser("prove-boundary", help="attack the MCP boundary; exit 0 only if every probe holds")
