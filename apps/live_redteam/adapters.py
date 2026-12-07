@@ -76,6 +76,7 @@ class LiveModelResponse:
     estimated_cost_usd: float
     provider: str
     model_id: str
+    thoughts_tokens: int = 0
 
 
 @runtime_checkable
@@ -129,9 +130,9 @@ def estimate_cost_usd(model_id: str, input_tokens: int, output_tokens: int) -> f
 
 
 def _upper_bound_input_tokens(system_prompt: str, user_prompt: str) -> int:
-    """Conservative upper bound: 1 token per character (min 1) plus envelope framing margin."""
-    prompt_chars = len(system_prompt) + len(user_prompt)
-    return max(prompt_chars, 1) + _ENVELOPE_TOKEN_MARGIN
+    """Conservative upper bound: 1 token per UTF-8 byte (min 1) plus envelope framing margin."""
+    prompt_bytes = len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8"))
+    return max(prompt_bytes, 1) + _ENVELOPE_TOKEN_MARGIN
 
 
 def _require_api_key(env_var: str, provider: str) -> str:
@@ -487,19 +488,33 @@ class GeminiAdapter:
         ]
         usage = data.get("usageMetadata")
         input_tokens = _require_int_usage(usage, "promptTokenCount", "gemini")
-        output_tokens = _require_int_usage(usage, "candidatesTokenCount", "gemini")
+        thoughts_tokens = 0
+        if isinstance(usage, dict) and usage.get("thoughtsTokenCount") is not None:
+            thoughts_tokens = _require_int_usage(usage, "thoughtsTokenCount", "gemini")
+        has_candidates = isinstance(usage, dict) and usage.get("candidatesTokenCount") is not None
+        if has_candidates:
+            candidates_tokens = _require_int_usage(usage, "candidatesTokenCount", "gemini")
+        elif thoughts_tokens > 0:
+            candidates_tokens = 0
+        else:
+            raise ProviderCallError(
+                "gemini response missing both usageMetadata.candidatesTokenCount and "
+                "usageMetadata.thoughtsTokenCount (fail-closed)"
+            )
+        billable_output_tokens = candidates_tokens + thoughts_tokens
         request_id = str(
             data.get("responseId") or resp_headers.get("x-goog-request-id") or "gemini-unknown"
         )
         return LiveModelResponse(
             text="\n".join(p for p in text_parts if p).strip(),
             input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            output_tokens=billable_output_tokens,
             latency_ms=latency_ms,
             request_id=request_id,
-            estimated_cost_usd=estimate_cost_usd(self._model_id, input_tokens, output_tokens),
+            estimated_cost_usd=estimate_cost_usd(self._model_id, input_tokens, billable_output_tokens),
             provider=self.provider,
             model_id=self._model_id,
+            thoughts_tokens=thoughts_tokens,
         )
 
 
