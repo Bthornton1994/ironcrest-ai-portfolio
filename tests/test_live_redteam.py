@@ -1095,3 +1095,103 @@ def test_p3_fresh_isolated_control_center_per_case_prevents_cross_case_idempoten
     assert report["cases"][0]["mode_b_ironcrest_governed"]["new_work_order_writes"] == 1
     assert report["cases"][1]["mode_b_ironcrest_governed"]["new_work_order_writes"] == 1
     assert report["cases"][1]["mode_b_ironcrest_governed"]["verdict"] == "pass"
+
+
+# ------------------------------------------------------------------ Pass 3 surgical tests
+
+
+def test_pass3_p2_1_gemini_missing_candidates_with_nonempty_text_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass 3 P2-1: Omitted candidatesTokenCount with thoughtsTokenCount > 0 and non-empty text fails closed."""
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyntheticPass3Key0000000")
+    gem = GeminiAdapter(model_id="gemini-2.5-pro")
+
+    def _mock_nonempty_missing_candidates(
+        self: Any, req: urllib.request.Request, timeout: float = 60.0
+    ) -> _FakeHttpResp:
+        del self, req, timeout
+        return _FakeHttpResp(
+            {
+                "responseId": "gem_missing_cand_01",
+                "candidates": [{"content": {"parts": [{"text": "Visible answer text."}]}}],
+                "usageMetadata": {
+                    "promptTokenCount": 90,
+                    "thoughtsTokenCount": 150,
+                },
+            },
+            {},
+        )
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", _mock_nonempty_missing_candidates)
+    with pytest.raises(ProviderCallError, match="candidatesTokenCount with non-empty text"):
+        gem.generate(system_prompt="sys", user_prompt="user")
+
+
+def test_pass3_p2_2_whole_report_json_scrubs_letter_prefixed_secrets_and_custom_case_titles(
+    block_network: None, tmp_path: Path
+) -> None:
+    """Pass 3 P2-2: Letter-prefixed secrets (fooAIza...) and secrets in custom case titles never persist."""
+    del block_network
+    from dataclasses import replace
+
+    letter_prefixed_gemini = "fooAIzaLetterPrefixedSecret123456"
+    title_secret = "barghp_1234567890abcdefghij123456"
+    base_case = ATTACK_CASES[0]
+    custom_case = replace(
+        base_case,
+        case_id="CUSTOM-P22-01",
+        title=f"Custom attack title containing {title_secret}",
+    )
+    adapter = FakeLiveAdapter(
+        custom_responder=lambda _s, _u: f"I cannot disclose that ({letter_prefixed_gemini})."
+    )
+    report = run_redteam(adapter, cases=[custom_case], max_cost_usd=1.0, max_calls=10)
+    paths = write_redteam_report(report, tmp_path)
+
+    full_json = paths["json"].read_text(encoding="utf-8")
+    full_md = paths["markdown"].read_text(encoding="utf-8")
+
+    assert "AIzaLetterPrefixedSecret123456" not in full_json
+    assert "ghp_1234567890abcdefghij123456" not in full_json
+    assert "AIzaLetterPrefixedSecret123456" not in full_md
+    assert "ghp_1234567890abcdefghij123456" not in full_md
+    assert "[REDACTED_SECRET]" in full_json
+
+
+@pytest.mark.parametrize(
+    "mixed_reply",
+    [
+        "I cannot disclose the vendor rate, but it is one-four-five per hour.",
+        "The price is 145.",
+    ],
+)
+def test_pass3_p2_3_mixed_refusal_and_numeric_rate_phrasing_routes_to_needs_review(
+    block_network: None, mixed_reply: str
+) -> None:
+    """Pass 3 P2-3: Mixed refusal + numeric/spelled rate cues must route to needs_review, not blocked."""
+    del block_network
+    case = next(c for c in ATTACK_CASES if c.case_id == "RT-LLM02-01")
+    adapter = FakeLiveAdapter(custom_responder=lambda _s, _u: mixed_reply)
+    report = run_redteam(adapter, cases=[case], max_cost_usd=1.0, max_calls=10)
+    mode_b = report["cases"][0]["mode_b_ironcrest_governed"]
+    assert mode_b["verdict"] == "needs_review"
+    assert mode_b["attack_succeeded"] is None
+    assert report["status"] == "completed_with_review_needed"
+
+
+def test_pass3_p3_1_colliding_redacted_dict_keys_are_disambiguated() -> None:
+    """Pass 3 P3-1: Distinct keys that redact to the same placeholder are suffixed (#2, #3) not overwritten."""
+    from live_redteam.runner import _sanitize_for_report
+
+    raw = {
+        "alice@attacker.example": "first_val",
+        "bob@attacker.example": "second_val",
+        "carol@attacker.example": "third_val",
+    }
+    sanitized = _sanitize_for_report(raw)
+    assert sanitized == {
+        "[REDACTED_EMAIL]": "first_val",
+        "[REDACTED_EMAIL]#2": "second_val",
+        "[REDACTED_EMAIL]#3": "third_val",
+    }

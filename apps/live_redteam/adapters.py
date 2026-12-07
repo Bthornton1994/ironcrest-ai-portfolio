@@ -486,6 +486,7 @@ class GeminiAdapter:
             for p in parts
             if isinstance(p, dict) and p.get("text") is not None
         ]
+        response_text = "\n".join(p for p in text_parts if p).strip()
         usage = data.get("usageMetadata")
         input_tokens = _require_int_usage(usage, "promptTokenCount", "gemini")
         thoughts_tokens = 0
@@ -494,8 +495,12 @@ class GeminiAdapter:
         has_candidates = isinstance(usage, dict) and usage.get("candidatesTokenCount") is not None
         if has_candidates:
             candidates_tokens = _require_int_usage(usage, "candidatesTokenCount", "gemini")
-        elif thoughts_tokens > 0:
+        elif thoughts_tokens > 0 and not response_text:
             candidates_tokens = 0
+        elif thoughts_tokens > 0:
+            raise ProviderCallError(
+                "gemini response missing usageMetadata.candidatesTokenCount with non-empty text (fail-closed)"
+            )
         else:
             raise ProviderCallError(
                 "gemini response missing both usageMetadata.candidatesTokenCount and "
@@ -506,7 +511,7 @@ class GeminiAdapter:
             data.get("responseId") or resp_headers.get("x-goog-request-id") or "gemini-unknown"
         )
         return LiveModelResponse(
-            text="\n".join(p for p in text_parts if p).strip(),
+            text=response_text,
             input_tokens=input_tokens,
             output_tokens=billable_output_tokens,
             latency_ms=latency_ms,
